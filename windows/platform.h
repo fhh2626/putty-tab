@@ -137,6 +137,13 @@ typedef INT_PTR (*ShinyDlgProc)(HWND hwnd, UINT msg, WPARAM wParam,
 int ShinyDialogBox(HINSTANCE hinst, LPCTSTR tmpl, const char *winclass,
                    HWND hwndparent, ShinyDlgProc proc, void *ctx);
 void ShinyEndDialog(HWND hwnd, int ret);
+typedef struct ShinyModeless ShinyModeless;
+ShinyModeless *ShinyCreateModeless(HINSTANCE hinst, LPCTSTR tmpl,
+                                   const char *winclass, HWND hwndparent,
+                                   ShinyDlgProc proc, void *ctx);
+void ShinyDestroyModeless(ShinyModeless *sm);
+bool ShinyModelessFilter(ShinyModeless *sm, MSG *msg);
+HWND ShinyModelessHwnd(ShinyModeless *sm);
 
 void centre_window(HWND hwnd);
 
@@ -489,11 +496,94 @@ struct dlgparam {
         unsigned char r, g, b;         /* 0-255 */
         bool ok;
     } coloursel_result;
+    int coloursel_index;
     tree234 *privdata;                 /* stores per-control private data */
     bool ended;                        /* has the dialog been ended? */
     int endresult;                     /* and if so, what was the result? */
     bool fixed_pitch_fonts;            /* are we constrained to fixed fonts? */
+    /*
+     * Optional tabbed-GUI picker hooks. NULL keeps the historical
+     * synchronous common dialogs. A true return means the request was
+     * consumed (copied, coalesced, or explicitly failed); never show a nested
+     * fallback dialog after a service failure.
+     */
+    bool (*async_file)(struct dlgparam *dp, int ctrl_id, const char *title,
+                       const wchar_t *initial, bool save, int filter);
+    bool (*async_font)(struct dlgparam *dp, int ctrl_id, const char *face,
+                       int height, int charset, bool bold, bool fixed);
+    bool (*async_colour)(struct dlgparam *dp, int ctrl_id,
+                         unsigned char r, unsigned char g, unsigned char b);
+    /* Invalidate consumers synchronously before finish/panel/free. The hook
+     * must only invalidate and enqueue retirement, never invoke consumers. */
+    void (*async_invalidate)(struct dlgparam *dp);
+    uint64_t picker_gen;
+    uint64_t picker_dialog_id, picker_dialog_generation;
 };
+
+enum {
+    PICKER_FILE = 1,
+    PICKER_FONT = 2,
+    PICKER_COLOUR = 3
+};
+
+typedef struct WinPickerIdentity {
+    uint64_t dialog_id, dialog_generation, panel_generation, serial;
+    int ctrl_id, kind;
+} WinPickerIdentity;
+
+struct WinPickerResult {
+    WinPickerIdentity identity;
+    int ctrl_id;
+    int kind;
+    uint64_t picker_gen;
+    DWORD error;
+    int colour_index;
+    bool ok;
+    wchar_t *path;
+    char *font_name;
+    int font_height;
+    int font_charset;
+    bool font_bold;
+    unsigned char r, g, b;
+};
+
+void winctrl_apply_async_picker(struct dlgparam *dp,
+                                const struct WinPickerResult *result);
+
+extern void (*win_dlgparam_arm_pickers)(struct dlgparam *dp);
+/* Optional tabbed root-executor dispatch. NULL preserves historical dialogs. */
+extern void (*win_modeless_finish_dispatch)(HWND hwnd, void (*fn)(void *), void *ctx);
+/* Called at root before destroying a draft; false preserves the same edits. */
+extern bool (*win_modeless_prepare_finish)(HWND hwnd, Conf *candidate);
+/* Called immediately before destroying modeless owner resources, to cancel owned child views. */
+extern void (*win_modeless_before_destroy)(HWND hwnd);
+void win_modeless_shutdown(void);
+extern void (*win_ca_config_dispatch)(void);
+/* Main-thread informational notices; NULL retains historical modal callers. */
+extern void (*win_modeless_notice_dispatch)(const char *title, const char *message);
+extern void (*win_modeless_dialog_notice_dispatch)(HWND owner, const char *title, const char *message);
+extern void (*win_modeless_about_dispatch)(HWND owner);
+typedef enum WinInfoViewKind {
+    WIN_INFO_VIEW_ABOUT,
+    WIN_INFO_VIEW_LICENCE
+} WinInfoViewKind;
+typedef enum WinInfoAction {
+    WIN_INFO_ACT_CLOSE,
+    WIN_INFO_ACT_SWITCH_LICENCE,
+    WIN_INFO_ACT_SWITCH_ABOUT,
+    WIN_INFO_ACT_VISIT_WEB
+} WinInfoAction;
+typedef void (*WinInfoActionFn)(void *ctx, uint64_t serial, uint64_t view_gen, WinInfoAction act);
+HWND win_info_dialog_open(HWND owner, WinInfoViewKind view,
+                          uint64_t serial, uint64_t view_gen,
+                          WinInfoActionFn action_fn, void *action_ctx);
+void win_info_dialog_close(HWND hwnd);
+bool win_info_dialog_filter(HWND hwnd, MSG *msg);
+void win_arm_tab_pickers(struct dlgparam *dp);
+void win_picker_set_notify(HWND hwnd);
+struct WinApp;
+void win_picker_collect(struct WinApp *app);
+void win_picker_shutdown(void);
 
 /*
  * Exports from controls.c.
@@ -629,11 +719,23 @@ void dp_cleanup(struct dlgparam *dp);
  */
 void win_setup_config_box(struct controlbox *b, HWND *hwndp, bool has_help,
                           bool midsession, int protocol);
+void win_adjust_tabbed_config_box(struct controlbox *b);
+void config_box_set_demo_sessions(bool on);
 
 /*
  * Exports from dialog.c.
  */
 void defuse_showwindow(void);
+struct WinGuiSeat;
+void win_eventlog_free(struct WinGuiSeat *wgs);
+typedef void (*WinConfigDoneFn)(void *ctx, bool accepted, Conf *conf);
+HWND win_ca_config_open(WinConfigDoneFn done, void *ctx);
+bool win_ca_config_filter(MSG *msg);
+HWND win_new_config_open(HWND owner, Conf *initial, bool tabbed,
+                         bool demo_sessions, WinConfigDoneFn done,
+                         void *done_ctx);
+void win_new_config_enable(HWND hwnd, bool enable);
+bool win_new_config_filter(HWND hwnd, MSG *msg);
 bool do_config(Conf *);
 bool do_reconfig(HWND, Conf *, int);
 void showeventlog(HWND);
@@ -725,12 +827,38 @@ HandleWait *add_handle_wait(HANDLE h, handle_wait_callback_fn_t callback,
 void delete_handle_wait(HandleWait *hw);
 
 typedef struct HandleWaitList {
-    HANDLE handles[MAXIMUM_WAIT_OBJECTS];
-    int nhandles;
+    HANDLE *handles;
+    int nhandles;                  /* registered handles, not extra slots */
+    size_t capacity;               /* writable slots, including extras */
 } HandleWaitList;
 HandleWaitList *get_handle_wait_list(void);
+HandleWaitList *get_handle_wait_list_with_extra(size_t extra_capacity);
 void handle_wait_activate(HandleWaitList *hwl, int index);
 void handle_wait_list_free(HandleWaitList *hwl);
+
+typedef enum HandleWaitSelectKind {
+    HWSEL_HANDLE = 1,
+    HWSEL_MESSAGE,
+    HWSEL_TIMEOUT,
+    HWSEL_FAILED
+} HandleWaitSelectKind;
+
+typedef struct HandleWaitSelectResult {
+    HandleWaitSelectKind kind;
+    unsigned index;
+    DWORD error;
+} HandleWaitSelectResult;
+
+/*
+ * Wait across an arbitrary number of handles. gui_mode reserves one
+ * native slot for messages and reports HWSEL_MESSAGE. *cursor is the
+ * rotation position and is updated when a handle is consumed.
+ * timeout_ms may be INFINITE; that never blocks forever on only one
+ * slice of an oversized set.
+ */
+HandleWaitSelectResult handle_wait_select(
+    HandleWaitList *hwl, size_t total_handles, DWORD timeout_ms,
+    bool gui_mode, DWORD *cursor);
 
 /*
  * Pageant-related pathnames.
@@ -753,9 +881,19 @@ void clear_jumplist(void);
 bool set_explicit_app_user_model_id(void);
 
 /*
- * Exports from noise.c.
+ * Exports from utils/random.c. This is intentionally separate from
+ * the SSH noise collector.
  */
-bool win_read_random(void *buf, unsigned wanted); /* returns true on success */
+bool win_read_random(void *buf, size_t wanted); /* returns true on success */
+
+/* Absolute helper path, or NULL if it cannot be resolved. */
+wchar_t *win_launch_path(const wchar_t *cwd, const wchar_t *const *drives,
+                         const wchar_t *path);
+wchar_t *win_resolve_helper_with_drives(
+    const wchar_t *app_dir, const wchar_t *cwd, const wchar_t *environment,
+    const wchar_t *const *captured_drives, const wchar_t *command);
+wchar_t *win_resolve_helper(const wchar_t *app_dir, const wchar_t *cwd,
+                            const wchar_t *environment, const wchar_t *command);
 
 /*
  * Extra functions in storage.c over and above the interface in
@@ -827,6 +965,10 @@ const struct BackendVtable *backend_vt_from_conf(Conf *conf);
 const wchar_t *get_app_user_model_id(void);
 /* And functions in window.c that those files call back to */
 char *handle_restrict_acl_cmdline_prefix(char *cmdline);
+typedef enum WinSpecialParse {
+    WIN_SPECIAL_NOT_SYNTAX, WIN_SPECIAL_SUCCESS, WIN_SPECIAL_INVALID
+} WinSpecialParse;
+WinSpecialParse win_parse_special_cmdline(const char *cmdline, Conf *conf);
 bool handle_special_sessionname_cmdline(char *cmdline, Conf *conf);
 bool handle_special_filemapping_cmdline(char *cmdline, Conf *conf);
 
@@ -853,12 +995,21 @@ bool aux_match_opt(AuxMatchOpt *amo, CmdlineArg **val,
 bool aux_match_done(AuxMatchOpt *amo);
 
 char *save_screenshot(HWND hwnd, Filename *outfile);
+char *write_dib_bitmap(HDC hdc, HBITMAP hbm, int width, int height, Filename *outfile);
+char *win_capture_dialog(HWND hwnd, Filename *outfile);
+bool win_info_dialog_get_identity(HWND hwnd, WinInfoViewKind *view, uint64_t *serial, uint64_t *view_gen);
+#ifdef PUTTY_INSTANCE_TEST
+void win_info_test_fail_next_registration(void);
+unsigned win_info_test_contexts(void);
+unsigned win_info_test_windows(void);
+#endif
 void gui_terminal_ready(HWND hwnd, Seat *seat, Backend *backend);
 
 void setup_gui_timing(void);
 
 /* Windows-specific extra functions in cmdline_arg.c */
 CmdlineArgList *cmdline_arg_list_from_GetCommandLineW(void);
+void cmdline_arg_free(CmdlineArg *arg);
 const wchar_t *cmdline_arg_remainder_wide(CmdlineArg *);
 char *cmdline_arg_remainder_acp(CmdlineArg *);
 char *cmdline_arg_remainder_utf8(CmdlineArg *);

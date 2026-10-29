@@ -67,20 +67,34 @@ void cli_main_loop(cliloop_pre_t pre, cliloop_post_t post, void *ctx)
              * get WAIT_TIMEOUT */
         }
 
-        HandleWaitList *hwl = get_handle_wait_list();
+        size_t extra_slots = n_extra_handles;
+        if (winselcli_event != INVALID_HANDLE_VALUE)
+            extra_slots++;
+        HandleWaitList *hwl = get_handle_wait_list_with_extra(extra_slots);
         size_t winselcli_index = -(size_t)1;
         size_t extra_base = hwl->nhandles;
         if (winselcli_event != INVALID_HANDLE_VALUE) {
-            assert(extra_base < MAXIMUM_WAIT_OBJECTS);
             winselcli_index = extra_base++;
             hwl->handles[winselcli_index] = winselcli_event;
         }
         size_t total_handles = extra_base + n_extra_handles;
-        assert(total_handles < MAXIMUM_WAIT_OBJECTS);
         for (size_t i = 0; i < n_extra_handles; i++)
             hwl->handles[extra_base + i] = extra_handles[i];
 
-        n = WaitForMultipleObjects(total_handles, hwl->handles, false, ticks);
+        static DWORD cli_cursor = 0;
+        HandleWaitSelectResult sel = handle_wait_select(
+            hwl, total_handles, ticks, false, &cli_cursor);
+        if (sel.kind == HWSEL_HANDLE)
+            n = WAIT_OBJECT_0 + sel.index;
+        else if (sel.kind == HWSEL_TIMEOUT)
+            n = WAIT_TIMEOUT;
+        else if (sel.kind == HWSEL_FAILED) {
+            handle_wait_list_free(hwl);
+            modalfatalbox("HANDLE wait failed: %s", win_strerror(sel.error));
+            break;
+        }
+        else
+            n = WAIT_TIMEOUT;
 
         size_t extra_handle_index = n_extra_handles;
 

@@ -186,11 +186,33 @@ static void sshproxy_logging_error(LogPolicy *lp, const char *event)
     sfree(msg);
 }
 
+static const char *sshproxy_launch_cwd(LogPolicy *lp)
+{
+    SshProxy *sp = container_of(lp, SshProxy, logpolicy);
+    return sp->clientlp ? lp_launch_cwd_utf8(sp->clientlp) : NULL;
+}
+
+static const void *sshproxy_launch_context(LogPolicy *lp)
+{
+    SshProxy *sp = container_of(lp, SshProxy, logpolicy);
+    return sp->clientlp ? lp_launch_context(sp->clientlp) : NULL;
+}
+
+static void sshproxy_cancel_append(LogPolicy *lp, void *ctx)
+{
+    SshProxy *sp = container_of(lp, SshProxy, logpolicy);
+    if (sp->clientlp)
+        lp_cancel_append_for_context(sp->clientlp, ctx);
+}
+
 static const LogPolicyVtable SshProxy_logpolicy_vt = {
     .eventlog = sshproxy_eventlog,
     .askappend = sshproxy_askappend,
     .logging_error = sshproxy_logging_error,
     .verbose = null_lp_verbose_no,
+    .launch_cwd_utf8 = sshproxy_launch_cwd,
+    .launch_context = sshproxy_launch_context,
+    .cancel_append_for_context = sshproxy_cancel_append,
 };
 
 /*
@@ -739,6 +761,9 @@ Socket *sshproxy_new_connection(SockAddr *addr, const char *hostname,
      * prefix on the hostname field.
      */
     prepare_session(sp->conf);
+
+    if (clientitr)
+        sp->clientlp = interactor_logpolicy(clientitr);
 
     sp->logctx = log_init(&sp->logpolicy, sp->conf);
 

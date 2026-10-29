@@ -195,10 +195,13 @@ void logfopen(LogContext *ctx)
 
 void logfclose(LogContext *ctx)
 {
+    if (ctx->state == L_OPENING)
+        lp_cancel_append_for_context(ctx->lp, ctx);
     if (ctx->lgfp) {
         fclose(ctx->lgfp);
         ctx->lgfp = NULL;
     }
+    bufchain_clear(&ctx->queue);
     ctx->state = L_CLOSED;
 }
 
@@ -406,13 +409,17 @@ void log_reconfig(LogContext *ctx, Conf *conf)
 {
     bool reset_logging;
 
-    if (!filename_equal(conf_get_filename(ctx->conf, CONF_logfilename),
+    reset_logging =
+        !filename_equal(conf_get_filename(ctx->conf, CONF_logfilename),
                         conf_get_filename(conf, CONF_logfilename)) ||
         conf_get_int(ctx->conf, CONF_logtype) !=
-        conf_get_int(conf, CONF_logtype))
+        conf_get_int(conf, CONF_logtype) ||
+        conf_get_int(ctx->conf, CONF_logxfovr) !=
+        conf_get_int(conf, CONF_logxfovr) ||
+        conf_get_bool(ctx->conf, CONF_logheader) !=
+        conf_get_bool(conf, CONF_logheader);
+    if (ctx->state == L_OPENING && reset_logging)
         reset_logging = true;
-    else
-        reset_logging = false;
 
     if (reset_logging)
         logfclose(ctx);

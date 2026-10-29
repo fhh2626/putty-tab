@@ -30,6 +30,10 @@ add_sources_from_current_dir(utils
   utils/open_for_write_would_lose_data.c
   utils/pgp_fingerprints_msgbox.c
   utils/platform_get_x_display.c
+  utils/random.c
+  utils/helper-resolve.c
+  utils/launch-path.c
+  utils/special-launch.c
   utils/registry.c
   utils/request_file.c
   utils/screenshot.c
@@ -103,16 +107,66 @@ add_executable(putty
   window.c
   putty.c
   help.c
+  putty-app.c
+  putty-launch.c
+  putty-launch-parse.c
+  putty-admission.c
+  putty-prompts.c
+  putty-pickers.c
+  putty-clipboard.c
+  putty-instance.c
+  putty-tab-end.c
   ${CMAKE_SOURCE_DIR}/stubs/no-console.c
   putty.rc)
 be_list(putty PuTTY SSH SERIAL OTHERBACKENDS)
 add_dependencies(putty generated_licence_h)
+target_compile_definitions(putty PRIVATE PUTTY_TABBED_GUI)
 target_link_libraries(putty
   guiterminal guimisc eventloop sshclient otherbackends settings network crypto
   utils
+  comctl32
   ${platform_libraries})
 set_target_properties(putty PROPERTIES WIN32_EXECUTABLE ON)
 installed_program(putty)
+
+# The controller tests link the real app, prompts, dialogs and window glue;
+# only final backend effects are supplied by the test through WinAppEffects.
+get_target_property(putty_production_sources putty SOURCES)
+add_executable(test_win_app ${CMAKE_SOURCE_DIR}/test/test_win_app.c
+  ${CMAKE_SOURCE_DIR}/test/test_win_instance.c
+  ${CMAKE_SOURCE_DIR}/test/test_launch_integration.c
+  ${CMAKE_SOURCE_DIR}/test/test_pickers_clipboard.c
+  ${CMAKE_SOURCE_DIR}/test/test_geometry_demo.c dialog.c ${putty_production_sources})
+add_dependencies(test_win_app generated_licence_h)
+target_compile_definitions(test_win_app PRIVATE PUTTY_TABBED_GUI PUTTY_INSTANCE_TEST PUTTY_PICKER_TEST)
+target_link_libraries(test_win_app
+  guiterminal guimisc eventloop sshclient otherbackends settings network crypto
+  utils comctl32 ${platform_libraries})
+add_test(NAME win_launch_integration COMMAND test_win_app --launch-integration)
+set_tests_properties(win_launch_integration PROPERTIES TIMEOUT 150)
+add_test(NAME win_app_controller COMMAND test_win_app)
+add_test(NAME win_geometry_demo COMMAND test_win_app --geometry-demo-tests)
+set_tests_properties(win_geometry_demo PROPERTIES TIMEOUT 30)
+add_test(NAME win_pickers_clipboard COMMAND test_win_app --picker-clipboard-tests)
+set_tests_properties(win_pickers_clipboard PROPERTIES TIMEOUT 60)
+add_test(NAME win_instance_broker COMMAND test_win_app --broker-tests)
+set_tests_properties(win_instance_broker PROPERTIES TIMEOUT 45)
+set_tests_properties(win_app_controller PROPERTIES TIMEOUT 30)
+
+add_executable(test_backend_end ${CMAKE_SOURCE_DIR}/test/test_backend_end.c
+  ${CMAKE_SOURCE_DIR}/ssh/ssh.c ${putty_production_sources})
+add_dependencies(test_backend_end generated_licence_h)
+target_compile_definitions(test_backend_end PRIVATE PUTTY_TABBED_GUI TEST_SSH_END)
+target_link_libraries(test_backend_end
+  guiterminal guimisc eventloop sshclient otherbackends settings network crypto
+  utils comctl32 ${platform_libraries})
+add_test(NAME backend_end COMMAND test_backend_end)
+
+add_executable(test_nontabbed_reconfig ${CMAKE_SOURCE_DIR}/test/test_nontabbed_reconfig.c)
+add_dependencies(test_nontabbed_reconfig legacy_reconfig_fixture)
+target_link_libraries(test_nontabbed_reconfig ws2_32 ${platform_libraries})
+add_test(NAME win_nontabbed_reconfig COMMAND test_nontabbed_reconfig)
+set_tests_properties(win_nontabbed_reconfig PROPERTIES TIMEOUT 30)
 
 add_executable(puttytel
   window.c
@@ -133,6 +187,21 @@ target_link_libraries(puttytel
   ${platform_libraries})
 set_target_properties(puttytel PROPERTIES WIN32_EXECUTABLE ON)
 installed_program(puttytel)
+
+# Historical production GUI with only a test entry wrapper isolating settings.
+get_target_property(legacy_reconfig_sources puttytel SOURCES)
+list(FILTER legacy_reconfig_sources EXCLUDE REGEX "window\\.c$|TARGET_OBJECTS")
+add_executable(legacy_reconfig_fixture
+  ${CMAKE_SOURCE_DIR}/test/legacy_reconfig_fixture.c ${legacy_reconfig_sources})
+be_list(legacy_reconfig_fixture PuTTYtel SERIAL OTHERBACKENDS)
+add_dependencies(legacy_reconfig_fixture generated_licence_h)
+target_link_libraries(legacy_reconfig_fixture
+  guiterminal guimisc eventloop otherbackends settings network utils ${platform_libraries})
+set_target_properties(legacy_reconfig_fixture PROPERTIES WIN32_EXECUTABLE ON)
+
+# The GNU-style clang driver also embeds a CMake manifest, which
+# collides with the manifest already stored in the .rc file.
+# Manifest suppression is applied after every Windows GUI target exists.
 
 add_executable(puttygen
   puttygen.c
@@ -206,3 +275,13 @@ target_link_libraries(test_terminal
   guiterminal settings eventloop utils ${platform_libraries})
 
 add_sources_from_current_dir(test_conf no-jump-list.c handle-wait.c)
+
+if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND
+   NOT CMAKE_C_COMPILER_FRONTEND_VARIANT MATCHES "MSVC")
+  # This must follow CMake's /MANIFEST:EMBED in the link line.
+  foreach(tgt putty puttytel legacy_reconfig_fixture pageant puttygen pterm plink pscp psftp test_win_app test_backend_end)
+    if(TARGET ${tgt})
+      target_link_libraries(${tgt} "-Wl,/MANIFEST:NO")
+    endif()
+  endforeach()
+endif()

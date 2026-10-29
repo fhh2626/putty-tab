@@ -109,3 +109,75 @@ void ShinyEndDialog(HWND hwnd, int ret)
     state->result = ret;
     state->ended = true;
 }
+
+struct ShinyModeless {
+    HWND hwnd;
+    struct ShinyDialogBoxState *state;
+};
+
+static void shiny_register_class(HINSTANCE hinst, const char *winclass)
+{
+    WNDCLASS wc;
+    wc.style = CS_DBLCLKS | CS_SAVEBITS | CS_BYTEALIGNWINDOW;
+    wc.lpfnWndProc = DefDlgProc;
+    wc.cbClsExtra = 0;
+    wc.cbWndExtra = DLGWINDOWEXTRA + sizeof(LONG_PTR);
+    wc.hInstance = hinst;
+    wc.hIcon = NULL;
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH) (COLOR_BACKGROUND + 1);
+    wc.lpszMenuName = NULL;
+    wc.lpszClassName = winclass;
+    RegisterClass(&wc);
+}
+
+ShinyModeless *ShinyCreateModeless(HINSTANCE hinst, LPCTSTR tmpl,
+                                   const char *winclass, HWND hwndparent,
+                                   ShinyDlgProc proc, void *ctx)
+{
+    shiny_register_class(hinst, winclass);
+    ShinyModeless *sm = snew(ShinyModeless);
+    struct ShinyDialogBoxState *state = snew(struct ShinyDialogBoxState);
+    memset(state, 0, sizeof(*state));
+    state->proc = proc;
+    state->ctx = ctx;
+    sm->state = state;
+    sdb_tempstate = state;
+    sm->hwnd = CreateDialog(hinst, tmpl, hwndparent, ShinyRealDlgProc);
+    sdb_tempstate = NULL;
+    if (!sm->hwnd) {
+        sfree(state);
+        sfree(sm);
+        return NULL;
+    }
+    SetWindowLongPtr(sm->hwnd, DLGWINDOWEXTRA, (LONG_PTR)state);
+    return sm;
+}
+
+void ShinyDestroyModeless(ShinyModeless *sm)
+{
+    if (!sm)
+        return;
+    HWND hwnd = sm->hwnd;
+    struct ShinyDialogBoxState *state = sm->state;
+    sm->hwnd = NULL;
+    sm->state = NULL;
+    if (hwnd)
+        DestroyWindow(hwnd);
+    sfree(state);
+    sfree(sm);
+}
+
+bool ShinyModelessFilter(ShinyModeless *sm, MSG *msg)
+{
+    if (!sm || !sm->hwnd || !IsWindow(sm->hwnd) || !msg)
+        return false;
+    if (msg->hwnd != sm->hwnd && !IsChild(sm->hwnd, msg->hwnd))
+        return false;
+    return IsDialogMessage(sm->hwnd, msg) ? true : false;
+}
+
+HWND ShinyModelessHwnd(ShinyModeless *sm)
+{
+    return sm ? sm->hwnd : NULL;
+}

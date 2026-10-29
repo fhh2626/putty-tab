@@ -668,3 +668,345 @@ bool conf_deserialise(Conf *conf, BinarySource *src)
         conf_insert(conf, entry);
     }
 }
+
+static struct conf_entry *conf_lookup_none(Conf *conf, int primary)
+{
+    struct key key;
+    key.primary = primary;
+    return find234(conf->tree, &key, NULL);
+}
+
+static struct conf_entry *conf_lookup_int(Conf *conf, int primary, int sub)
+{
+    struct key key;
+    key.primary = primary;
+    key.secondary.i = sub;
+    return find234(conf->tree, &key, NULL);
+}
+
+static bool launch_need_int_span(Conf *conf, int primary, int count, char **err,
+                                 const char *what)
+{
+    for (int i = 0; i < count; i++) {
+        if (!conf_lookup_int(conf, primary, i)) {
+            if (err)
+                *err = dupprintf("launch configuration is missing %s %d", what, i);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool conf_deserialise_launch(Conf *conf, BinarySource *src, char **err)
+{
+    if (err)
+        *err = NULL;
+    if (!conf || !src || count234(conf->tree) != 0) {
+        if (err)
+            *err = dupstr("launch configuration parser was given a non-empty Conf");
+        return false;
+    }
+
+    size_t entries = 0;
+    size_t strings = 0;
+    while (1) {
+        unsigned primary = get_uint32(src);
+        if (get_err(src)) {
+            conf_clear(conf);
+            if (err) *err = dupstr("launch configuration is truncated");
+            return false;
+        }
+        if (primary == 0xFFFFFFFFU)
+            return true;
+        if (primary >= N_CONFIG_OPTIONS) {
+            conf_clear(conf);
+            if (err) *err = dupstr("launch configuration key is unknown");
+            return false;
+        }
+        if (++entries > 100000) {
+            conf_clear(conf);
+            if (err) *err = dupstr("launch configuration has too many entries");
+            return false;
+        }
+
+        struct conf_entry *entry = snew(struct conf_entry);
+        memset(entry, 0, sizeof(*entry));
+        entry->key.primary = primary;
+        bool dup = false;
+        switch (conf_key_info[primary].subkey_type) {
+          case CONF_TYPE_INT:
+            entry->key.secondary.i = toint(get_uint32(src));
+            dup = conf_lookup_int(conf, primary, entry->key.secondary.i) != NULL;
+            break;
+          case CONF_TYPE_STR:
+            entry->key.secondary.s = dupstr(get_asciz(src));
+            {
+                struct key key;
+                key.primary = primary;
+                key.secondary.s = entry->key.secondary.s;
+                dup = find234(conf->tree, &key, NULL) != NULL;
+            }
+            break;
+          case CONF_TYPE_NONE:
+            dup = conf_lookup_none(conf, primary) != NULL;
+            break;
+          default:
+            sfree(entry);
+            conf_clear(conf);
+            if (err) *err = dupstr("launch configuration subkey type is unsupported");
+            return false;
+        }
+
+        switch (conf_key_info[primary].value_type) {
+          case CONF_TYPE_BOOL:
+            entry->value.u.boolval = get_bool(src);
+            break;
+          case CONF_TYPE_INT:
+            entry->value.u.intval = toint(get_uint32(src));
+            break;
+          case CONF_TYPE_STR:
+            entry->value.u.stringval.str = dupstr(get_asciz(src));
+            entry->value.u.stringval.utf8 = false;
+            break;
+          case CONF_TYPE_UTF8:
+            entry->value.u.stringval.str = dupstr(get_asciz(src));
+            entry->value.u.stringval.utf8 = true;
+            break;
+          case CONF_TYPE_STR_AMBI:
+            entry->value.u.stringval.str = dupstr(get_asciz(src));
+            entry->value.u.stringval.utf8 = get_bool(src);
+            break;
+          case CONF_TYPE_FILENAME:
+            entry->value.u.fileval = filename_deserialise(src);
+            break;
+          case CONF_TYPE_FONT:
+            entry->value.u.fontval = fontspec_deserialise(src);
+            break;
+          default:
+            free_entry(entry);
+            conf_clear(conf);
+            if (err) *err = dupstr("launch configuration value type is unsupported");
+            return false;
+        }
+
+        if (get_err(src) || dup) {
+            free_entry(entry);
+            conf_clear(conf);
+            if (err)
+                *err = dupstr(dup ? "launch configuration repeats a key"
+                                  : "launch configuration is truncated");
+            return false;
+        }
+        if (conf_key_info[primary].value_type == CONF_TYPE_STR ||
+            conf_key_info[primary].value_type == CONF_TYPE_UTF8 ||
+            conf_key_info[primary].value_type == CONF_TYPE_STR_AMBI) {
+            const char *s = entry->value.u.stringval.str;
+            strings += s ? strlen(s) : 0;
+        }
+        if (strings > 8u * 1024u * 1024u) {
+            free_entry(entry);
+            conf_clear(conf);
+            if (err) *err = dupstr("launch configuration strings are too large");
+            return false;
+        }
+        conf_insert(conf, entry);
+    }
+}
+
+bool conf_has_int_key(Conf *conf, int primary, int subkey)
+{
+    if (!conf || primary < 0 || primary >= N_CONFIG_OPTIONS)
+        return false;
+    if (conf_key_info[primary].subkey_type != CONF_TYPE_INT)
+        return false;
+    return conf_lookup_int(conf, primary, subkey) != NULL;
+}
+
+static bool launch_schema_ready;
+static unsigned char launch_schema_none[N_CONFIG_OPTIONS];
+struct launch_schema_int {
+    int primary, subkey;
+};
+static struct launch_schema_int *launch_schema_ints;
+static size_t launch_schema_nint;
+
+void conf_launch_schema_init(Conf *defaults)
+{
+    if (launch_schema_ready || !defaults)
+        return;
+    int n = count234(defaults->tree);
+    launch_schema_ints = snewn(n > 0 ? n : 1, struct launch_schema_int);
+    for (int i = 0; i < n; i++) {
+        struct conf_entry *entry = index234(defaults->tree, i);
+        int key = entry->key.primary;
+        if (key < 0 || key >= N_CONFIG_OPTIONS)
+            continue;
+        if (conf_key_info[key].subkey_type == CONF_TYPE_NONE)
+            launch_schema_none[key] = 1;
+        else if (conf_key_info[key].subkey_type == CONF_TYPE_INT) {
+            launch_schema_ints[launch_schema_nint].primary = key;
+            launch_schema_ints[launch_schema_nint].subkey = entry->key.secondary.i;
+            launch_schema_nint++;
+        }
+    }
+    launch_schema_ready = true;
+}
+
+bool conf_launch_schema_ready(void)
+{
+    return launch_schema_ready;
+}
+
+static bool launch_permutation(Conf *conf, int key, int count, char **err)
+{
+    for (int i = 0; i < count; i++) {
+        struct conf_entry *entry = conf_lookup_int(conf, key, i);
+        if (!entry || entry->value.u.intval < 0 || entry->value.u.intval >= count)
+            goto invalid;
+        for (int j = 0; j < i; j++)
+            if (conf_get_int_int(conf, key, j) == entry->value.u.intval)
+                goto invalid;
+    }
+    return true;
+  invalid:
+    if (err) *err = dupprintf("launch preference list %d is not a permutation", key);
+    return false;
+}
+
+bool conf_validate_for_launch(Conf *conf, char **err)
+{
+    if (err)
+        *err = NULL;
+    if (!launch_schema_ready) {
+        if (err) *err = dupstr("launch configuration schema is not ready");
+        return false;
+    }
+    if (!conf) {
+        if (err) *err = dupstr("launch configuration is missing");
+        return false;
+    }
+    for (int key = 0; key < N_CONFIG_OPTIONS; key++) {
+        if (conf_key_info[key].subkey_type != CONF_TYPE_NONE)
+            continue;
+        struct conf_entry *entry = conf_lookup_none(conf, key);
+        if (!entry) {
+            if (launch_schema_none[key]) {
+                if (err)
+                    *err = dupprintf("launch configuration is missing key %d", key);
+                return false;
+            }
+            continue;
+        }
+        if (!launch_schema_none[key]) {
+            if (err) *err = dupprintf("launch configuration key %d is unavailable on this platform", key);
+            return false;
+        }
+        switch (conf_key_info[key].value_type) {
+          case CONF_TYPE_STR:
+          case CONF_TYPE_UTF8:
+          case CONF_TYPE_STR_AMBI:
+            if (!entry->value.u.stringval.str) {
+                if (err) *err = dupstr("launch configuration string is null");
+                return false;
+            }
+            break;
+          case CONF_TYPE_FILENAME:
+            if (!entry->value.u.fileval) {
+                if (err) *err = dupstr("launch configuration filename is null");
+                return false;
+            }
+            break;
+          case CONF_TYPE_FONT:
+            if (!entry->value.u.fontval) {
+                if (err) *err = dupstr("launch configuration font is null");
+                return false;
+            }
+            break;
+          default:
+            break;
+        }
+    }
+    if (count234(conf->tree) > 100000) {
+        if (err) *err = dupstr("launch configuration has too many entries");
+        return false;
+    }
+    size_t strings = 0;
+    for (int i = 0; i < count234(conf->tree); i++) {
+        struct conf_entry *entry = index234(conf->tree, i);
+        int key = entry->key.primary;
+        int value_type = conf_key_info[key].value_type;
+        if (value_type == CONF_TYPE_STR || value_type == CONF_TYPE_UTF8 ||
+            value_type == CONF_TYPE_STR_AMBI) {
+            const char *value = entry->value.u.stringval.str;
+            if (!value || strlen(value) > 8u * 1024u * 1024u - strings) {
+                if (err) *err = dupstr("launch configuration strings are too large");
+                return false;
+            }
+            strings += strlen(value);
+        }
+        if (conf_key_info[key].subkey_type != CONF_TYPE_INT) continue;
+        bool found = false;
+        for (size_t j = 0; j < launch_schema_nint; j++)
+            if (launch_schema_ints[j].primary == key &&
+                launch_schema_ints[j].subkey == entry->key.secondary.i) {
+                found = true;
+                break;
+            }
+        if (!found) {
+            if (err) *err = dupprintf("launch configuration index %d[%d] is invalid", key, entry->key.secondary.i);
+            return false;
+        }
+    }
+    int gss_count = 0;
+    for (size_t i = 0; i < launch_schema_nint; i++) {
+        int key = launch_schema_ints[i].primary;
+        int sub = launch_schema_ints[i].subkey;
+        if (!conf_lookup_int(conf, key, sub)) {
+            if (err) *err = dupprintf("launch configuration is missing key %d[%d]", key, sub);
+            return false;
+        }
+        if (key == CONF_ssh_gsslist) gss_count++;
+    }
+    if (!launch_permutation(conf, CONF_ssh_kexlist, KEX_MAX, err) ||
+        !launch_permutation(conf, CONF_ssh_hklist, HK_MAX, err) ||
+        !launch_permutation(conf, CONF_ssh_cipherlist, CIPHER_MAX, err) ||
+        !launch_permutation(conf, CONF_ssh_gsslist, gss_count, err))
+        return false;
+    for (int i = 0; i < CONF_NCOLOURS * 3; i++) {
+        struct conf_entry *entry = conf_lookup_int(conf, CONF_colours, i);
+        if (!entry || entry->value.u.intval < 0 || entry->value.u.intval > 255) {
+            if (err) *err = dupstr("launch configuration colour is out of range");
+            return false;
+        }
+    }
+    if (!launch_need_int_span(conf, CONF_colours, CONF_NCOLOURS * 3, err, "colour") ||
+        !launch_need_int_span(conf, CONF_wordness, 256, err, "wordness") ||
+        !launch_need_int_span(conf, CONF_ssh_kexlist, KEX_MAX, err, "kex") ||
+        !launch_need_int_span(conf, CONF_ssh_hklist, HK_MAX, err, "hostkey") ||
+        !launch_need_int_span(conf, CONF_ssh_cipherlist, CIPHER_MAX, err, "cipher"))
+        return false;
+
+    if (!conf_lookup_none(conf, CONF_host) || !conf_lookup_none(conf, CONF_protocol)) {
+        if (err) *err = dupstr("launch configuration is missing its session target");
+        return false;
+    }
+    struct conf_entry *port = conf_lookup_none(conf, CONF_port);
+    struct conf_entry *width = conf_lookup_none(conf, CONF_width);
+    struct conf_entry *height = conf_lookup_none(conf, CONF_height);
+    struct conf_entry *lines = conf_lookup_none(conf, CONF_savelines);
+    if (!port || port->value.u.intval < 0 || port->value.u.intval > 65535) {
+        if (err) *err = dupstr("launch configuration port is invalid");
+        return false;
+    }
+    if (!width || !height ||
+        width->value.u.intval < 1 || width->value.u.intval > 100000 ||
+        height->value.u.intval < 1 || height->value.u.intval > 100000) {
+        if (err) *err = dupstr("launch configuration size is invalid");
+        return false;
+    }
+    if (!lines || lines->value.u.intval < 0 || lines->value.u.intval > 10000000) {
+        if (err) *err = dupstr("launch configuration scrollback is invalid");
+        return false;
+    }
+    return true;
+}

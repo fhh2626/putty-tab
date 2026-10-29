@@ -445,6 +445,7 @@ struct terminal_tag {
      */
     struct term_userpass_state *userpass_state;
     bool userpass_utf8_override;
+    int userpass_charset_override; /* 0 inherit, 1 utf-8, 2 legacy */
 
     /* Input method state. */
     termline *preedit_termline;

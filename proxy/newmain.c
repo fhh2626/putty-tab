@@ -357,8 +357,29 @@ Socket *new_main_connection(
     wr->sockimpl.vt = &preconn_sockvt;
 
     logeventf(logctx, "Running pre-connect command: %s", command);
-    wr->preconn = platform_start_subprocess(
-        command, &wr->cmdplugimpl, "pre-connect command stderr", &wr->waiter);
+    const void *launch_ctx = logctx_launch_context(logctx);
+    wr->preconn = launch_ctx
+        ? platform_start_subprocess_with_ctx(
+              command, &wr->cmdplugimpl, "pre-connect command stderr",
+              &wr->waiter, launch_ctx)
+        : platform_start_subprocess_with_cwd(
+              command, &wr->cmdplugimpl, "pre-connect command stderr",
+              &wr->waiter, logctx_launch_cwd_utf8(logctx));
+
+    const char *pre_err = sk_socket_error(wr->preconn);
+    if (pre_err || !wr->waiter) {
+        char *err_copy = dupstr(pre_err ? pre_err : "Pre-connect command failed to start");
+        sfree(command);
+        /* Detach preconn and addr before preconn_close so sk_close doesn't double-free or misbehave */
+        Socket *failed_preconn = wr->preconn;
+        wr->preconn = NULL;
+        preconn_close(&wr->sockimpl);
+        if (failed_preconn)
+            sk_close(failed_preconn);
+        Socket *err_sock = new_error_socket_consume_string(plug, err_copy);
+        return err_sock;
+    }
+
     subproc_waiter_set_callback(wr->waiter, preconn_subproc_terminated, wr);
     sk_write_eof(wr->preconn);
 

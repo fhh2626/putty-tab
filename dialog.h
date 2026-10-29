@@ -646,6 +646,11 @@ void dlg_coloursel_start(dlgcontrol *ctrl, dlgparam *dp,
                          int r, int g, int b);
 bool dlg_coloursel_results(dlgcontrol *ctrl, dlgparam *dp,
                            int *r, int *g, int *b);
+/* 新增: remember the palette index captured when the selector opened. */
+void dlg_coloursel_start_target(dlgcontrol *ctrl, dlgparam *dp, int index,
+                                int r, int g, int b);
+bool dlg_coloursel_results_target(dlgcontrol *ctrl, dlgparam *dp, int *index,
+                                  int *r, int *g, int *b);
 
 /*
  * This routine is used by the platform-independent code to

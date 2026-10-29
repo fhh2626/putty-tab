@@ -1384,6 +1384,15 @@ struct SeatVtable {
      * Returns true if the seat has a cursor. Returns false if not.
      */
     bool (*get_cursor_position)(Seat *seat, int *x, int *y);
+
+    /*
+     * Optional. Invalidate confirmations whose callback context is
+     * exactly ctx. NULL means there is nothing to cancel.
+     */
+    void (*cancel_prompts_for_context)(Seat *seat, void *callback_ctx);
+    /* Optional: preserve a UI session until the whole backend transport ends,
+     * not merely its foreground channel. NULL keeps historical semantics. */
+    bool (*keep_until_backend_ends)(Seat *seat);
 };
 
 static inline size_t seat_output(
@@ -1430,6 +1439,16 @@ static inline SeatPromptResult seat_confirm_weak_cached_hostkey(
 static inline const SeatDialogPromptDescriptions *seat_prompt_descriptions(
     Seat *seat)
 { return seat->vt->prompt_descriptions(seat); }
+static inline void seat_cancel_prompts_for_context(Seat *seat, void *ctx)
+{
+    if (seat && seat->vt->cancel_prompts_for_context)
+        seat->vt->cancel_prompts_for_context(seat, ctx);
+}
+static inline bool seat_keep_until_backend_ends(Seat *seat)
+{
+    return seat && seat->vt->keep_until_backend_ends &&
+        seat->vt->keep_until_backend_ends(seat);
+}
 static inline bool seat_is_utf8(Seat *seat)
 { return seat->vt->is_utf8(seat); }
 static inline void seat_echoedit_update(Seat *seat, bool ec, bool ed)
@@ -2042,6 +2061,10 @@ void term_provide_logctx(Terminal *term, LogContext *logctx);
 void term_set_focus(Terminal *term, bool has_focus);
 char *term_get_ttymode(Terminal *term, const char *mode);
 SeatPromptResult term_get_userpass_input(Terminal *term, prompts_t *p);
+/* 0 = inherit process default, 1 = UTF-8, 2 = legacy charset handling. */
+void term_set_userpass_charset(Terminal *term, int mode);
+bool term_get_userpass_utf8_override(Terminal *term);
+int term_get_userpass_charset(Terminal *term);
 void term_set_trust_status(Terminal *term, bool trusted);
 void term_keyinput(Terminal *, int codepage, const void *buf, int len);
 void term_keyinputw(Terminal *, const wchar_t *widebuf, int len);
@@ -2049,6 +2072,7 @@ void term_get_cursor_position(Terminal *term, int *x, int *y);
 void term_setup_window_titles(Terminal *term, const char *title_hostname);
 void term_notify_minimised(Terminal *term, bool minimised);
 void term_notify_palette_changed(Terminal *term);
+const rgb *term_get_palette(Terminal *term);
 void term_notify_window_pos(Terminal *term, int x, int y);
 void term_notify_window_size_pixels(Terminal *term, int x, int y);
 void term_palette_override(Terminal *term, unsigned osc4_index, rgb rgb);
@@ -2110,6 +2134,26 @@ struct LogPolicyVtable {
      * Ask whether extra verbose log messages are required.
      */
     bool (*verbose)(LogPolicy *lp);
+
+    /*
+     * Optional UTF-8 working directory for this session's local
+     * helper processes. NULL if the front end has no per-session cwd.
+     * Absent (function pointer NULL) means the same thing.
+     */
+    const char *(*launch_cwd_utf8)(LogPolicy *lp);
+
+    /*
+     * Optional opaque per-session launch context. NULL means the
+     * historical process environment. Front ends that have no
+     * context leave the function pointer NULL.
+     */
+    const void *(*launch_context)(LogPolicy *lp);
+
+    /*
+     * Optional. Invalidate an outstanding askappend whose callback
+     * context is exactly ctx. NULL means there is nothing to cancel.
+     */
+    void (*cancel_append_for_context)(LogPolicy *lp, void *callback_ctx);
 };
 struct LogPolicy {
     const LogPolicyVtable *vt;
@@ -2125,6 +2169,17 @@ static inline void lp_logging_error(LogPolicy *lp, const char *event)
 { lp->vt->logging_error(lp, event); }
 static inline bool lp_verbose(LogPolicy *lp)
 { return lp->vt->verbose(lp); }
+static inline const char *lp_launch_cwd_utf8(LogPolicy *lp)
+{
+    if (lp && lp->vt->launch_cwd_utf8)
+        return lp->vt->launch_cwd_utf8(lp);
+    return NULL;
+}
+static inline void lp_cancel_append_for_context(LogPolicy *lp, void *ctx)
+{
+    if (lp && lp->vt->cancel_append_for_context)
+        lp->vt->cancel_append_for_context(lp, ctx);
+}
 
 /* Defined in clicons.c, used in several console command-line tools */
 extern LogPolicy console_cli_logpolicy[];
@@ -2145,6 +2200,24 @@ void logfclose(LogContext *logctx);
 void logtraffic(LogContext *logctx, unsigned char c, int logmode);
 void logflush(LogContext *logctx);
 LogPolicy *log_get_policy(LogContext *logctx);
+static inline const char *logctx_launch_cwd_utf8(LogContext *ctx)
+{
+    if (!ctx)
+        return NULL;
+    return lp_launch_cwd_utf8(log_get_policy(ctx));
+}
+static inline const void *lp_launch_context(LogPolicy *lp)
+{
+    if (lp && lp->vt->launch_context)
+        return lp->vt->launch_context(lp);
+    return NULL;
+}
+static inline const void *logctx_launch_context(LogContext *ctx)
+{
+    if (!ctx)
+        return NULL;
+    return lp_launch_context(log_get_policy(ctx));
+}
 void logevent(LogContext *logctx, const char *event);
 void logeventf(LogContext *logctx, const char *fmt, ...) PRINTF_LIKE(2, 3);
 void logeventvf(LogContext *logctx, const char *fmt, va_list ap);
@@ -2392,11 +2465,20 @@ extern const cmdline_get_passwd_input_state cmdline_get_passwd_input_state_new;
 int cmdline_process_param(CmdlineArg *, CmdlineArg *, int, Conf *);
 void cmdline_run_saved(Conf *);
 void cmdline_cleanup(void);
+char *cmdline_take_password(void);
+void cmdline_reset_parse_state(void);
+bool cmdline_seen_legacy_charset(void);
+bool cmdline_seen_restrict_acl(void);
 SeatPromptResult cmdline_get_passwd_input(
     prompts_t *p, cmdline_get_passwd_input_state *state, bool restartable);
+SeatPromptResult cmdline_get_passwd_input_explicit(
+    prompts_t *p, cmdline_get_passwd_input_state *state,
+    char **password, bool restartable);
 bool cmdline_host_ok(Conf *);
 bool cmdline_verbose(void);
 bool cmdline_loaded_session(void);
+typedef void (*cmdline_load_error_fn)(const char *session_name);
+extern cmdline_load_error_fn cmdline_load_error;
 
 /*
  * Abstraction provided by each platform to represent a command-line
@@ -2703,6 +2785,7 @@ unsigned long timing_last_clock(void);
 void queue_toplevel_callback(toplevel_callback_fn_t fn, void *ctx);
 bool run_toplevel_callbacks(void);
 bool toplevel_callback_pending(void);
+bool toplevel_callback_running(void);
 void delete_callbacks(
     bool (*delete_this_one)(void *predicate_ctx, toplevel_callback_fn_t fn,
                             void *callback_ctx), void *predicate_ctx);
@@ -2742,6 +2825,28 @@ void request_callback_notifications(toplevel_callback_notify_fn_t notify,
  */
 Socket *platform_start_subprocess(
     const char *cmd, Plug *plug, const char *pfx, SubprocessWaiter **waiter);
+/*
+ * cwd_utf8 NULL keeps the historical process-cwd behaviour. Non-NULL
+ * is a UTF-8 directory for this subprocess only and must not change
+ * the caller's current directory. Unix builds ignore it.
+ */
+Socket *platform_start_subprocess_with_cwd(
+    const char *cmd, Plug *plug, const char *pfx, SubprocessWaiter **waiter,
+    const char *cwd_utf8);
+/*
+ * ctx NULL keeps historical behaviour. A non-NULL value is the
+ * front end's opaque launch context; Windows consumes it and other
+ * platforms ignore it. Callers must keep ctx alive across the call.
+ */
+Socket *platform_start_subprocess_with_ctx(
+    const char *cmd, Plug *plug, const char *pfx, SubprocessWaiter **waiter,
+    const void *launch_ctx);
+
+bool conf_deserialise_launch(Conf *conf, BinarySource *src, char **err);
+void conf_launch_schema_init(Conf *defaults);
+bool conf_launch_schema_ready(void);
+bool conf_validate_for_launch(Conf *conf, char **err);
+bool conf_has_int_key(Conf *conf, int primary, int subkey);
 
 /* API for SubprocessWaiter. On Windows, everything is
  * EXITTYPE_NORMAL, because exits and signal terminations aren't

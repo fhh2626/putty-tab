@@ -112,9 +112,18 @@ void queue_toplevel_callback(toplevel_callback_fn_t fn, void *ctx)
     cb->next = NULL;
 }
 
+bool toplevel_callback_running(void)
+{
+    return cbcurr != NULL;
+}
+
 bool run_toplevel_callbacks(void)
 {
     bool done_something = false;
+
+    /* cbcurr is process-global and is not re-entrancy safe. */
+    if (cbcurr)
+        return false;
 
     if (cbhead) {
         /*

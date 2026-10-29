@@ -169,6 +169,10 @@ void dlg_coloursel_start(dlgcontrol *ctrl, dlgparam *dp,
                          int r, int g, int b) { }
 bool dlg_coloursel_results(dlgcontrol *ctrl, dlgparam *dp,
                            int *r, int *g, int *b) { return false; }
+void dlg_coloursel_start_target(dlgcontrol *ctrl, dlgparam *dp, int index,
+                                int r, int g, int b) { }
+bool dlg_coloursel_results_target(dlgcontrol *ctrl, dlgparam *dp, int *index,
+                                  int *r, int *g, int *b) { return false; }
 void dlg_refresh(dlgcontrol *ctrl, dlgparam *dp) { }
 bool dlg_is_visible(dlgcontrol *ctrl, dlgparam *dp) { return false; }
 

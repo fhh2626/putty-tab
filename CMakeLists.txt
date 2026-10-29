@@ -187,6 +187,40 @@ add_executable(test_conf
 be_list(test_conf TestConf SSH SERIAL OTHERBACKENDS)
 target_link_libraries(test_conf sshclient otherbackends settings network crypto utils ${platform_libraries})
 
+enable_testing()
+add_test(NAME conf COMMAND test_conf)
+
+add_executable(test_tab_end
+  test/test_tab_end.c
+  windows/putty-tab-end.c)
+target_include_directories(test_tab_end PRIVATE windows)
+add_test(NAME tab_end COMMAND test_tab_end)
+
+if(platform STREQUAL windows)
+  add_executable(test_putty_launch
+    test/test_putty_launch.c
+    windows/putty-launch.c
+    windows/putty-admission.c
+    stubs/no-gss.c)
+  target_include_directories(test_putty_launch PRIVATE windows)
+  target_link_libraries(test_putty_launch settings utils ${platform_libraries})
+
+  add_executable(test_handle_wait
+    test/test_handle_wait.c
+    windows/handle-wait.c)
+
+  add_executable(test_admission
+    test/test_admission.c
+    windows/putty-admission.c)
+  target_include_directories(test_admission PRIVATE windows)
+  target_link_libraries(test_admission utils ${platform_libraries})
+  target_include_directories(test_handle_wait PRIVATE windows)
+  target_link_libraries(test_handle_wait utils ${platform_libraries})
+  add_test(NAME launch_packet COMMAND test_putty_launch)
+  add_test(NAME admission COMMAND test_admission)
+  add_test(NAME handle_wait COMMAND test_handle_wait)
+endif()
+
 foreach(subdir ${platform} ${extra_dirs})
   add_subdirectory(${subdir})
 endforeach()

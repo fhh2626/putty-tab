@@ -21,6 +21,12 @@
 #include "security-api.h"
 #include "win-gui-seat.h"
 #include "tree234.h"
+#ifdef PUTTY_TABBED_GUI
+#include "putty-app.h"
+#include "putty-launch.h"
+#include "putty-instance.h"
+#include "putty-tab-end.h"
+#endif
 
 #ifdef NO_MULTIMON
 #include <multimon.h>
@@ -100,12 +106,15 @@ static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
 static int TranslateKey(WinGuiSeat *wgs, UINT message, WPARAM wParam,
                         LPARAM lParam, unsigned char *output);
 static void init_palette(WinGuiSeat *wgs);
+static void free_palette(WinGuiSeat *wgs);
+static void replace_palette(WinGuiSeat *wgs);
 static void init_fonts(WinGuiSeat *wgs, int, int);
 static void init_dpi_info(WinGuiSeat *wgs);
 static void another_font(WinGuiSeat *wgs, int);
 static void deinit_fonts(WinGuiSeat *wgs);
 static void set_input_locale(WinGuiSeat *wgs, HKL);
 static void update_savedsess_menu(WinGuiSeat *wgs);
+static void build_session_menus(WinGuiSeat *wgs);
 static void init_winfuncs(void);
 
 static bool is_full_screen(WinGuiSeat *wgs);
@@ -204,7 +213,33 @@ static const TermWinVtable windows_termwin_vt = {
     .unthrottle = wintw_unthrottle,
 };
 
-static HICON trust_icon = INVALID_HANDLE_VALUE;
+#ifdef PUTTY_TABBED_GUI
+static void win_tab_resolve_filename(WinGuiSeat *wgs, int key);
+static void win_tab_apply_runtime(WinGuiSeat *wgs);
+#endif
+
+static HWND tab_outer(WinGuiSeat *wgs)
+{
+#ifdef PUTTY_TABBED_GUI
+    if (wgs && wgs->tabbed && wgs->app) {
+        HWND frame = win_app_hwnd(wgs->app);
+        if (frame)
+            return frame;
+    }
+#endif
+    return wgs ? wgs->term_hwnd : NULL;
+}
+
+static bool tab_background(WinGuiSeat *wgs)
+{
+#ifdef PUTTY_TABBED_GUI
+    return wgs && wgs->tabbed && wgs->app &&
+        !win_app_is_active(wgs->app, wgs);
+#else
+    (void)wgs;
+    return false;
+#endif
+}
 
 const bool share_can_be_downstream = true;
 const bool share_can_be_upstream = true;
@@ -239,6 +274,9 @@ static bool win_seat_eof(Seat *seat);
 static SeatPromptResult win_seat_get_userpass_input(Seat *seat, prompts_t *p);
 static void win_seat_notify_remote_exit(Seat *seat);
 static void win_seat_connection_fatal(Seat *seat, const char *msg);
+static void win_seat_notify_session_started(Seat *seat);
+static void win_seat_notify_remote_disconnect(Seat *seat);
+static bool win_seat_keep_until_backend_ends(Seat *seat);
 static void win_seat_nonfatal(Seat *seat, const char *msg);
 static void win_seat_update_specials_menu(Seat *seat);
 static void win_seat_set_busy_status(Seat *seat, BusyStatus status);
@@ -246,6 +284,7 @@ static void win_seat_set_trust_status(Seat *seat, bool trusted);
 static bool win_seat_can_set_trust_status(Seat *seat);
 static bool win_seat_get_cursor_position(Seat *seat, int *x, int *y);
 static bool win_seat_get_window_pixel_size(Seat *seat, int *x, int *y);
+void win_seat_cancel_prompts(Seat *seat, void *callback_ctx);
 
 static const SeatVtable win_seat_vt = {
     .output = win_seat_output,
@@ -253,9 +292,10 @@ static const SeatVtable win_seat_vt = {
     .sent = nullseat_sent,
     .banner = nullseat_banner_to_stderr,
     .get_userpass_input = win_seat_get_userpass_input,
-    .notify_session_started = nullseat_notify_session_started,
+    .notify_session_started = win_seat_notify_session_started,
     .notify_remote_exit = win_seat_notify_remote_exit,
-    .notify_remote_disconnect = nullseat_notify_remote_disconnect,
+    .notify_remote_disconnect = win_seat_notify_remote_disconnect,
+    .keep_until_backend_ends = win_seat_keep_until_backend_ends,
     .connection_fatal = win_seat_connection_fatal,
     .nonfatal = win_seat_nonfatal,
     .update_specials_menu = win_seat_update_specials_menu,
@@ -277,6 +317,7 @@ static const SeatVtable win_seat_vt = {
     .verbose = nullseat_verbose_yes,
     .interactive = nullseat_interactive_yes,
     .get_cursor_position = win_seat_get_cursor_position,
+    .cancel_prompts_for_context = win_seat_cancel_prompts,
 };
 
 static void start_backend(WinGuiSeat *wgs)
@@ -287,7 +328,11 @@ static void start_backend(WinGuiSeat *wgs)
 
     wgs->cmdline_get_passwd_state = cmdline_get_passwd_input_state_new;
 
+#ifdef PUTTY_TABBED_GUI
+    vt = wgs->demo_null ? &null_backend : backend_vt_from_conf(wgs->conf);
+#else
     vt = backend_vt_from_conf(wgs->conf);
+#endif
 
     seat_set_trust_status(&wgs->seat, true);
     error = backend_init(vt, &wgs->seat, &wgs->backend, wgs->logctx, wgs->conf,
@@ -306,10 +351,28 @@ static void start_backend(WinGuiSeat *wgs)
             msg = dupprintf("Unable to open connection to\n%s\n%s",
                             conf_dest(wgs->conf), error);
         }
-        sfree(error);
+#ifdef PUTTY_TABBED_GUI
+        if (wgs->tabbed) {
+            wgs->fatal_seen = true;
+            wgs->initialising_backend = false;
+            wgs->fatal_message = dupstr(msg);
+        }
+#endif
+#ifdef PUTTY_TABBED_GUI
+        if (!wgs->tabbed)
+#endif
         MessageBox(NULL, msg, str, MB_ICONERROR | MB_OK);
         sfree(str);
+#ifdef PUTTY_TABBED_GUI
+        if (wgs->tabbed) {
+            sfree(msg);
+            sfree(error);
+            win_app_on_remote_exit(wgs->app, wgs);
+            return;
+        }
+#endif
         sfree(msg);
+        sfree(error);
         exit(0);
     }
     term_setup_window_titles(wgs->term, realhost);
@@ -333,7 +396,8 @@ static void start_backend(WinGuiSeat *wgs)
      * whether it was us who removed it or not!)
      */
     for (i = 0; i < lenof(wgs->popup_menus); i++) {
-        DeleteMenu(wgs->popup_menus[i].menu, IDM_RESTART, MF_BYCOMMAND);
+        if (wgs->popup_menus[i].menu)
+            DeleteMenu(wgs->popup_menus[i].menu, IDM_RESTART, MF_BYCOMMAND);
     }
 
     wgs->session_closed = false;
@@ -367,6 +431,7 @@ static void close_session(void *vctx)
      * delete first to ensure we never end up with more than one.
      */
     for (i = 0; i < lenof(wgs->popup_menus); i++) {
+        if (!wgs->popup_menus[i].menu) continue;
         DeleteMenu(wgs->popup_menus[i].menu, IDM_RESTART, MF_BYCOMMAND);
         InsertMenu(wgs->popup_menus[i].menu, IDM_DUPSESS,
                    MF_BYCOMMAND | MF_ENABLED, IDM_RESTART, "&Restart Session");
@@ -452,6 +517,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
 
     hinst = inst;
     hprev = prev;
+#ifdef PUTTY_TABBED_GUI
+    return putty_tabbed_win_main(inst, prev, cmdline, show);
+#endif
 
     sk_init();
 
@@ -485,6 +553,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
 
     WinGuiSeat *wgs = snew(WinGuiSeat);
     memset(wgs, 0, sizeof(*wgs));
+    wgs->trust_icon = INVALID_HANDLE_VALUE;
     wgs_link(wgs);
 
     wgs->seat.vt = &win_seat_vt;
@@ -733,51 +802,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     /*
      * Set up the session-control options on the system menu.
      */
-    {
-        HMENU m;
-        int j;
-        char *str;
-
-        wgs->popup_menus[SYSMENU].menu = GetSystemMenu(wgs->term_hwnd, false);
-        wgs->popup_menus[CTXMENU].menu = CreatePopupMenu();
-
-        for (j = 0; j < lenof(wgs->popup_menus); j++) {
-            m = wgs->popup_menus[j].menu;
-            AppendMenu(m, MF_ENABLED, IDM_COPY, "&Copy");
-            AppendMenu(m, MF_ENABLED, IDM_PASTE, "&Paste");
-        }
-
-        wgs->savedsess_menu = CreateMenu();
-        get_sesslist(&sesslist, true);
-        update_savedsess_menu(wgs);
-
-        for (j = 0; j < lenof(wgs->popup_menus); j++) {
-            m = wgs->popup_menus[j].menu;
-
-            AppendMenu(m, MF_SEPARATOR, 0, 0);
-            AppendMenu(m, MF_ENABLED, IDM_SHOWLOG, "&Event Log");
-            AppendMenu(m, MF_SEPARATOR, 0, 0);
-            AppendMenu(m, MF_ENABLED, IDM_NEWSESS, "Ne&w Session...");
-            AppendMenu(m, MF_ENABLED, IDM_DUPSESS, "&Duplicate Session");
-            AppendMenu(m, MF_POPUP | MF_ENABLED, (UINT_PTR)wgs->savedsess_menu,
-                       "Sa&ved Sessions");
-            AppendMenu(m, MF_ENABLED, IDM_RECONF, "Chan&ge Settings...");
-            AppendMenu(m, MF_SEPARATOR, 0, 0);
-            AppendMenu(m, MF_ENABLED, IDM_COPYALL, "C&opy All to Clipboard");
-            AppendMenu(m, MF_ENABLED, IDM_CLRSB, "C&lear Scrollback");
-            AppendMenu(m, MF_ENABLED, IDM_RESET, "Rese&t Terminal");
-            AppendMenu(m, MF_SEPARATOR, 0, 0);
-            AppendMenu(m, (conf_get_int(wgs->conf, CONF_resize_action)
-                           == RESIZE_DISABLED) ? MF_GRAYED : MF_ENABLED,
-                       IDM_FULLSCREEN, "&Full Screen");
-            AppendMenu(m, MF_SEPARATOR, 0, 0);
-            if (has_help())
-                AppendMenu(m, MF_ENABLED, IDM_HELP, "&Help");
-            str = dupprintf("&About %s", appname);
-            AppendMenu(m, MF_ENABLED, IDM_ABOUT, str);
-            sfree(str);
-        }
-    }
+    build_session_menus(wgs);
 
     if (restricted_acl()) {
         lp_eventlog(&wgs->logpolicy, "Running with restricted process ACL");
@@ -803,7 +828,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
     gui_terminal_ready(wgs->term_hwnd, &wgs->seat, wgs->backend);
 
     while (1) {
-        int n;
         DWORD timeout;
 
         if (toplevel_callback_pending() ||
@@ -834,14 +858,20 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
 
         HandleWaitList *hwl = get_handle_wait_list();
 
-        n = MsgWaitForMultipleObjects(hwl->nhandles, hwl->handles, false,
-                                      timeout, QS_ALLINPUT);
-
-        if ((unsigned)(n - WAIT_OBJECT_0) < (unsigned)hwl->nhandles)
-            handle_wait_activate(hwl, n - WAIT_OBJECT_0);
+        static DWORD legacy_cursor = 0;
+        HandleWaitSelectResult sel = handle_wait_select(
+            hwl, (size_t)hwl->nhandles, timeout, true, &legacy_cursor);
+        if (sel.kind == HWSEL_HANDLE)
+            handle_wait_activate(hwl, (int)sel.index);
         handle_wait_list_free(hwl);
 
-        while (sw_PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
+        if (sel.kind == HWSEL_FAILED) {
+            modalfatalbox("HANDLE wait failed: %s", win_strerror(sel.error));
+            msg.wParam = 1;
+            goto finished;
+        }
+        for (int batch = 0; batch < 64 &&
+             sw_PeekMessage(&msg, NULL, 0, 0, PM_REMOVE); batch++) {
             if (msg.message == WM_QUIT)
                 goto finished;         /* two-level break */
 
@@ -883,9 +913,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
 static void wgs_cleanup(WinGuiSeat *wgs)
 {
     deinit_fonts(wgs);
-    sfree(wgs->logpal);
-    if (wgs->pal)
-        DeleteObject(wgs->pal);
+    free_palette(wgs);
     wgs_unlink(wgs);
     sfree(wgs);
 }
@@ -927,16 +955,9 @@ bool handle_special_sessionname_cmdline(char *p, Conf *conf)
     if (*p != '@')
         return false;
 
-    ptrlen sessionname = ptrlen_from_asciz(p + 1);
-    while (sessionname.len > 0 &&
-           isspace(((unsigned char *)sessionname.ptr)[sessionname.len-1]))
-        sessionname.len--;
-
-    char *dup = mkstr(sessionname);
-    bool loaded = do_defaults(dup, conf);
-    sfree(dup);
-
-    return loaded;
+    if (win_parse_special_cmdline(p, conf) != WIN_SPECIAL_SUCCESS)
+        cmdline_error("Invalid saved-session launch argument");
+    return true;
 }
 
 bool handle_special_filemapping_cmdline(char *p, Conf *conf)
@@ -954,21 +975,8 @@ bool handle_special_filemapping_cmdline(char *p, Conf *conf)
     if (*p != '&')
         return false;
 
-    HANDLE filemap;
-    unsigned cpsize;
-    if (sscanf(p + 1, "%p:%u", &filemap, &cpsize) != 2)
-        return false;
-
-    void *cp = MapViewOfFile(filemap, FILE_MAP_READ, 0, 0, cpsize);
-    if (!cp)
-        return false;
-
-    BinarySource src[1];
-    BinarySource_BARE_INIT(src, cp, cpsize);
-    if (!conf_deserialise(conf, src))
-        modalfatalbox("Serialised configuration data was invalid");
-    UnmapViewOfFile(cp);
-    CloseHandle(filemap);
+    if (win_parse_special_cmdline(p, conf) != WIN_SPECIAL_SUCCESS)
+        cmdline_error("Invalid mapped-configuration launch argument");
     return true;
 }
 
@@ -1023,6 +1031,43 @@ void cleanup_exit(int code)
 /*
  * Refresh the saved-session submenu from `sesslist'.
  */
+/* The historical complete menu is shared by ordinary and tabbed seats. */
+static void build_session_menus(WinGuiSeat *wgs)
+{
+    wgs->popup_menus[SYSMENU].menu = wgs->tabbed ? NULL :
+        GetSystemMenu(wgs->term_hwnd, false);
+    wgs->popup_menus[CTXMENU].menu = CreatePopupMenu();
+    wgs->savedsess_menu = CreateMenu();
+    get_sesslist(&sesslist, true);
+    update_savedsess_menu(wgs);
+    for (size_t j = 0; j < lenof(wgs->popup_menus); j++) {
+        HMENU m = wgs->popup_menus[j].menu;
+        if (!m) continue;
+        AppendMenu(m, MF_ENABLED, IDM_COPY, "&Copy");
+        AppendMenu(m, MF_ENABLED, IDM_PASTE, "&Paste");
+        AppendMenu(m, MF_SEPARATOR, 0, 0);
+        AppendMenu(m, MF_ENABLED, IDM_SHOWLOG, "&Event Log");
+        AppendMenu(m, MF_SEPARATOR, 0, 0);
+        AppendMenu(m, MF_ENABLED, IDM_NEWSESS, "Ne&w Session...");
+        AppendMenu(m, MF_ENABLED, IDM_DUPSESS, "&Duplicate Session");
+        AppendMenu(m, MF_POPUP | MF_ENABLED, (UINT_PTR)wgs->savedsess_menu,
+                   "Sa&ved Sessions");
+        AppendMenu(m, MF_ENABLED, IDM_RECONF, "Chan&ge Settings...");
+        AppendMenu(m, MF_SEPARATOR, 0, 0);
+        AppendMenu(m, MF_ENABLED, IDM_COPYALL, "C&opy All to Clipboard");
+        AppendMenu(m, MF_ENABLED, IDM_CLRSB, "C&lear Scrollback");
+        AppendMenu(m, MF_ENABLED, IDM_RESET, "Rese&t Terminal");
+        AppendMenu(m, MF_SEPARATOR, 0, 0);
+        AppendMenu(m, conf_get_int(wgs->conf, CONF_resize_action) == RESIZE_DISABLED ?
+                   MF_GRAYED : MF_ENABLED, IDM_FULLSCREEN, "&Full Screen");
+        AppendMenu(m, MF_SEPARATOR, 0, 0);
+        if (has_help()) AppendMenu(m, MF_ENABLED, IDM_HELP, "&Help");
+        char *str = dupprintf("&About %s", appname);
+        AppendMenu(m, MF_ENABLED, IDM_ABOUT, str);
+        sfree(str);
+    }
+}
+
 static void update_savedsess_menu(WinGuiSeat *wgs)
 {
     int i;
@@ -1095,6 +1140,8 @@ static void win_seat_update_specials_menu(Seat *seat)
     }
 
     for (j = 0; j < lenof(wgs->popup_menus); j++) {
+        if (!wgs->popup_menus[j].menu)
+            continue;
         if (wgs->specials_menu) {
             /* XXX does this free up all submenus? */
             DeleteMenu(wgs->popup_menus[j].menu, (UINT_PTR)wgs->specials_menu,
@@ -1137,9 +1184,14 @@ static void update_mouse_pointer(WinGuiSeat *wgs)
     }
     {
         HCURSOR cursor = LoadCursor(NULL, curstype);
-        SetClassLongPtr(wgs->term_hwnd, GCLP_HCURSOR, (LONG_PTR)cursor);
-        SetCursor(cursor); /* force redraw of cursor at current posn */
+        if (!(wgs->tabbed)) {
+            SetClassLongPtr(wgs->term_hwnd, GCLP_HCURSOR, (LONG_PTR)cursor);
+        }
+        if (!tab_background(wgs))
+            SetCursor(cursor); /* force redraw of cursor at current posn */
     }
+    if (wgs->tabbed && tab_background(wgs))
+        return;
     if (force_visible != forced_visible) {
         /* We want some cursor shapes to be visible always.
          * Along with show_mouseptr(), this manages the ShowCursor()
@@ -1170,6 +1222,31 @@ static void wintw_set_raw_mouse_mode_pointer(TermWin *tw, bool activate)
     update_mouse_pointer(wgs);
 }
 
+static bool win_seat_keep_until_backend_ends(Seat *seat)
+{
+    WinGuiSeat *wgs = container_of(seat, WinGuiSeat, seat);
+    return wgs->tabbed;
+}
+
+static void win_seat_notify_remote_disconnect(Seat *seat)
+{
+#ifdef PUTTY_TABBED_GUI
+    WinGuiSeat *wgs = container_of(seat, WinGuiSeat, seat);
+    if (wgs->tabbed && !wgs->destroying)
+        win_app_on_remote_exit(wgs->app, wgs);
+#else
+    (void)seat;
+#endif
+}
+
+static void win_seat_notify_session_started(Seat *seat)
+{
+    WinGuiSeat *wgs = container_of(seat, WinGuiSeat, seat);
+    /* Main channel open. -N and non-SSH backends may never call this,
+     * so a missing notification is not an authentication failure. */
+    wgs->session_started = true;
+}
+
 /*
  * Print a message box and close the connection.
  */
@@ -1178,9 +1255,23 @@ static void win_seat_connection_fatal(Seat *seat, const char *msg)
     WinGuiSeat *wgs = container_of(seat, WinGuiSeat, seat);
     char *title = dupprintf("%s Fatal Error", appname);
     show_mouseptr(wgs, true);
+#ifdef PUTTY_TABBED_GUI
+    if (wgs->tabbed) {
+        wgs->fatal_seen = true;
+        sfree(wgs->fatal_message);
+        wgs->fatal_message = dupstr(msg);
+    }
+#endif
+#ifdef PUTTY_TABBED_GUI
+    if (wgs->tabbed) {
+        sfree(title);
+        if (!wgs->destroying)
+            win_app_on_remote_exit(wgs->app, wgs);
+        return;
+    }
+#endif
     MessageBox(wgs->term_hwnd, msg, title, MB_ICONERROR | MB_OK);
     sfree(title);
-
     if (conf_get_int(wgs->conf, CONF_close_on_exit) == FORCE_ON)
         PostQuitMessage(1);
     else {
@@ -1196,6 +1287,13 @@ static void win_seat_nonfatal(Seat *seat, const char *msg)
     WinGuiSeat *wgs = container_of(seat, WinGuiSeat, seat);
     char *title = dupprintf("%s Error", appname);
     show_mouseptr(wgs, true);
+#ifdef PUTTY_TABBED_GUI
+    if (wgs->tabbed) {
+        win_app_notice(wgs->app, title, msg);
+        sfree(title);
+        return;
+    }
+#endif
     MessageBox(wgs->term_hwnd, msg, title, MB_ICONERROR | MB_OK);
     sfree(title);
 }
@@ -1597,12 +1695,14 @@ static void init_fonts(WinGuiSeat *wgs, int pick_width, int pick_height)
 
     ReleaseDC(wgs->term_hwnd, hdc);
 
-    if (trust_icon != INVALID_HANDLE_VALUE) {
-        DestroyIcon(trust_icon);
-    }
-    trust_icon = LoadImage(hinst, MAKEINTRESOURCE(IDI_MAINICON),
-                           IMAGE_ICON, wgs->font_width*2, wgs->font_height,
-                           LR_DEFAULTCOLOR);
+    if (wgs->trust_icon != NULL &&
+        wgs->trust_icon != INVALID_HANDLE_VALUE)
+        DestroyIcon(wgs->trust_icon);
+    wgs->trust_icon = LoadImage(hinst, MAKEINTRESOURCE(IDI_MAINICON),
+                                IMAGE_ICON, wgs->font_width*2, wgs->font_height,
+                                LR_DEFAULTCOLOR);
+    if (!wgs->trust_icon)
+        wgs->trust_icon = INVALID_HANDLE_VALUE;
 
     if (fontsize[FONT_UNDERLINE] != fontsize[FONT_NORMAL]) {
         wgs->und_mode = UND_LINE;
@@ -1687,10 +1787,10 @@ static void deinit_fonts(WinGuiSeat *wgs)
         wgs->fontflag[i] = false;
     }
 
-    if (trust_icon != INVALID_HANDLE_VALUE) {
-        DestroyIcon(trust_icon);
-    }
-    trust_icon = INVALID_HANDLE_VALUE;
+    if (wgs->trust_icon != NULL &&
+        wgs->trust_icon != INVALID_HANDLE_VALUE)
+        DestroyIcon(wgs->trust_icon);
+    wgs->trust_icon = INVALID_HANDLE_VALUE;
 }
 
 static void wintw_request_resize(TermWin *tw, int w, int h)
@@ -1704,15 +1804,18 @@ static void wintw_request_resize(TermWin *tw, int w, int h)
     /* Suppress server-originated resizing attempts if local resizing
      * is disabled entirely, or if it's supposed to change
      * rows/columns but the window is maximised. */
+    HWND outer = tab_outer(wgs);
     if (resize_action == RESIZE_DISABLED
-        || (resize_action == RESIZE_TERM && IsZoomed(wgs->term_hwnd))) {
+        || (resize_action == RESIZE_TERM &&
+            (IsZoomed(outer) || is_full_screen(wgs)))) {
         deny_resize = true;
     }
 
     vt = backend_vt_from_proto(be_default_protocol);
     if (vt && vt->flags & BACKEND_RESIZE_FORBIDDEN)
         deny_resize = true;
-    if (h == wgs->term->rows && w == wgs->term->cols) deny_resize = true;
+    if (!wgs->tabbed && h == wgs->term->rows && w == wgs->term->cols)
+        deny_resize = true;
 
     /* We still need to acknowledge a suppressed resize attempt. */
     if (deny_resize) {
@@ -1739,11 +1842,21 @@ static void wintw_request_resize(TermWin *tw, int w, int h)
         }
     }
 
-    if (resize_action != RESIZE_FONT && !IsZoomed(wgs->term_hwnd)) {
+#ifdef PUTTY_TABBED_GUI
+    if (wgs->tabbed && wgs->app) {
+        win_app_request_geometry(wgs->app, wgs, w, h);
+        term_resize_request_completed(wgs->term);
+        return;
+    }
+#endif
+
+    if (resize_action != RESIZE_FONT && !IsZoomed(outer) &&
+        !is_full_screen(wgs)) {
         width = wgs->extra_width + wgs->font_width * w;
         height = wgs->extra_height + wgs->font_height * h;
 
-        SetWindowPos(wgs->term_hwnd, NULL, 0, 0, width, height,
+        SetWindowPos(wgs->tabbed ? outer : wgs->term_hwnd, NULL, 0, 0,
+                     width, height,
                      SWP_NOACTIVATE | SWP_NOCOPYBITS |
                      SWP_NOMOVE | SWP_NOZORDER);
     } else {
@@ -1800,6 +1913,20 @@ static void reset_window(WinGuiSeat *wgs, int reinit)
 
     resize_action = conf_get_int(wgs->conf, CONF_resize_action);
     window_border = conf_get_int(wgs->conf, CONF_window_border);
+
+#ifdef PUTTY_TABBED_GUI
+    if (wgs->tabbed) {
+        if (reinit > 1) {
+            deinit_fonts(wgs);
+            init_fonts(wgs, 0, 0);
+        }
+        if (wgs->term)
+            term_invalidate(wgs->term);
+        if (wgs->app)
+            win_app_relayout(wgs->app);
+        return;
+    }
+#endif
 
     if (resize_action == RESIZE_DISABLED)
         reinit = 2;
@@ -2103,6 +2230,13 @@ static void exit_callback(void *vctx)
     WinGuiSeat *wgs = (WinGuiSeat *)vctx;
     int exitcode, close_on_exit;
 
+#ifdef PUTTY_TABBED_GUI
+    if (wgs->tabbed) {
+        if (!wgs->destroying)
+            win_app_on_remote_exit(wgs->app, wgs);
+        return;
+    }
+#endif
     if (!wgs->session_closed &&
         (exitcode = backend_exitcode(wgs->backend)) >= 0) {
         close_on_exit = conf_get_int(wgs->conf, CONF_close_on_exit);
@@ -2205,6 +2339,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
       case WM_CREATE:
         break;
       case WM_CLOSE: {
+#ifdef PUTTY_TABBED_GUI
+        if (wgs && wgs->tabbed) {
+            win_app_request_close_tab(wgs->app, wgs);
+            return 0;
+        }
+#endif
         char *title, *msg, *additional = NULL;
         show_mouseptr(wgs, true);
         title = dupprintf("%s Exit Confirmation", appname);
@@ -2225,10 +2365,31 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         sfree(additional);
         return 0;
       }
+      case WM_NCCREATE:
+#ifdef PUTTY_TABBED_GUI
+        {
+            CREATESTRUCTW *cs = (CREATESTRUCTW *)lParam;
+            if (cs && cs->lpCreateParams)
+                SetWindowLongPtr(hwnd, GWLP_USERDATA,
+                                 (LONG_PTR)cs->lpCreateParams);
+        }
+#endif
+        break;
+      case WM_NCDESTROY:
+#ifdef PUTTY_TABBED_GUI
+        SetWindowLongPtr(hwnd, GWLP_USERDATA, 0);
+#endif
+        break;
       case WM_DESTROY:
+#ifdef PUTTY_TABBED_GUI
+        /* Tab children never end the process. The frame does that
+         * after its own final destruction. */
+        return 0;
+#else
         show_mouseptr(wgs, true);
         PostQuitMessage(0);
         return 0;
+#endif
       case WM_INITMENUPOPUP:
         if ((HMENU)wParam == wgs->savedsess_menu) {
             /* About to pop up Saved Sessions sub-menu.
@@ -2241,6 +2402,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         break;
       case WM_COMMAND:
       case WM_SYSCOMMAND:
+#ifdef PUTTY_TABBED_GUI
+        if (message == WM_COMMAND && wgs->tabbed &&
+            !win_app_dispatching_command(wgs->app)) {
+            win_app_request_command(wgs->app, wgs, LOWORD(wParam));
+            return 0;
+        }
+#endif
         switch (wParam & ~0xF) {       /* low 4 bits reserved to Windows */
           case SC_VSCROLL:
           case SC_HSCROLL:
@@ -2264,6 +2432,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
           case IDM_NEWSESS:
           case IDM_DUPSESS:
           case IDM_SAVEDSESS: {
+#ifdef PUTTY_TABBED_GUI
+            if (wgs->tabbed) {
+                if ((wParam & ~0xF) == IDM_NEWSESS)
+                    win_app_show_new_config(wgs->app);
+                else if ((wParam & ~0xF) == IDM_DUPSESS)
+                    win_app_duplicate_tab(wgs->app, wgs);
+                else {
+                    unsigned int sessno = ((lParam - IDM_SAVED_MIN)
+                                           / MENU_SAVED_STEP) + 1;
+                    if (sessno < (unsigned)sesslist.nsessions)
+                        win_app_open_saved(wgs->app,
+                                           sesslist.sessions[sessno]);
+                }
+                break;
+            }
+#endif
             char b[2048];
             char *cl;
             const char *argprefix;
@@ -2345,6 +2529,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             break;
           }
           case IDM_RESTART:
+#ifdef PUTTY_TABBED_GUI
+            if (wgs->tabbed) {
+                win_app_request_restart(wgs->app, wgs);
+                break;
+            }
+#endif
             if (!wgs->backend) {
                 lp_eventlog(&wgs->logpolicy, "----- Session restarted -----");
                 term_pwron(wgs->term, false);
@@ -2353,6 +2543,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
 
             break;
           case IDM_RECONF: {
+#ifdef PUTTY_TABBED_GUI
+            if (wgs->tabbed) {
+                win_app_request_reconfig(wgs->app, wgs);
+                break;
+            }
+#endif
             Conf *prev_conf;
             int init_lvl = 1;
             bool reconfig_result;
@@ -2365,14 +2561,40 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             term_pre_reconfig(wgs->term, wgs->conf);
             prev_conf = conf_copy(wgs->conf);
 
+#ifdef PUTTY_TABBED_GUI
+            Conf *edited_source = NULL;
+            if (wgs->tabbed && wgs->source_conf)
+                edited_source = conf_copy(wgs->source_conf);
+            if (wgs->tabbed)
+                win_app_begin_modal(wgs->app);
+#endif
             reconfig_result = do_reconfig(
-                hwnd, wgs->conf,
+                hwnd,
+#ifdef PUTTY_TABBED_GUI
+                edited_source ? edited_source :
+#endif
+                wgs->conf,
                 wgs->backend ? backend_cfg_info(wgs->backend) : 0);
+#ifdef PUTTY_TABBED_GUI
+            if (wgs->tabbed)
+                win_app_end_modal(wgs->app);
+#endif
             wgs->reconfiguring = false;
             if (!reconfig_result) {
+#ifdef PUTTY_TABBED_GUI
+                if (edited_source)
+                    conf_free(edited_source);
+#endif
                 conf_free(prev_conf);
                 break;
             }
+#ifdef PUTTY_TABBED_GUI
+            if (edited_source) {
+                conf_free(wgs->source_conf);
+                wgs->source_conf = edited_source;
+                win_tab_apply_runtime(wgs);
+            }
+#endif
 
             conf_cache_data(wgs);
 
@@ -2393,7 +2615,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
             /* Pass new config data to the logging module */
             log_reconfig(wgs->logctx, wgs->conf);
 
-            sfree(wgs->logpal);
             /*
              * Flush the line discipline's edit buffer in the
              * case where local editing has just been disabled.
@@ -2413,11 +2634,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
 
             /* Reinitialise the colour palette, in case the terminal
              * just read new settings out of Conf */
-            if (wgs->pal)
-                DeleteObject(wgs->pal);
-            wgs->logpal = NULL;
-            wgs->pal = NULL;
-            init_palette(wgs);
+            replace_palette(wgs);
 
             /* Pass new config data to the back end */
             if (wgs->backend)
@@ -2446,14 +2663,19 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
                 nexflag = exflag;
                 if (conf_get_bool(wgs->conf, CONF_alwaysontop) !=
                     conf_get_bool(prev_conf, CONF_alwaysontop)) {
-                    if (conf_get_bool(wgs->conf, CONF_alwaysontop)) {
-                        nexflag |= WS_EX_TOPMOST;
-                        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                                     SWP_NOMOVE | SWP_NOSIZE);
-                    } else {
-                        nexflag &= ~(WS_EX_TOPMOST);
-                        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
-                                     SWP_NOMOVE | SWP_NOSIZE);
+                    HWND outer = tab_outer(wgs);
+                    if (!tab_background(wgs)) {
+                        if (conf_get_bool(wgs->conf, CONF_alwaysontop)) {
+                            if (!wgs->tabbed)
+                                nexflag |= WS_EX_TOPMOST;
+                            SetWindowPos(outer, HWND_TOPMOST, 0, 0, 0, 0,
+                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        } else {
+                            if (!wgs->tabbed)
+                                nexflag &= ~(WS_EX_TOPMOST);
+                            SetWindowPos(outer, HWND_NOTOPMOST, 0, 0, 0, 0,
+                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                        }
                     }
                 }
                 if (conf_get_bool(wgs->conf, CONF_sunken_edge))
@@ -2469,16 +2691,18 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
                 else
                     nflg &= ~WS_VSCROLL;
 
-                if (resize_action == RESIZE_DISABLED ||
-                    is_full_screen(wgs))
-                    nflg &= ~WS_THICKFRAME;
-                else
-                    nflg |= WS_THICKFRAME;
+                if (!wgs->tabbed) {
+                    if (resize_action == RESIZE_DISABLED ||
+                        is_full_screen(wgs))
+                        nflg &= ~WS_THICKFRAME;
+                    else
+                        nflg |= WS_THICKFRAME;
 
-                if (resize_action == RESIZE_DISABLED)
-                    nflg &= ~WS_MAXIMIZEBOX;
-                else
-                    nflg |= WS_MAXIMIZEBOX;
+                    if (resize_action == RESIZE_DISABLED)
+                        nflg &= ~WS_MAXIMIZEBOX;
+                    else
+                        nflg |= WS_MAXIMIZEBOX;
+                }
 
                 if (nflg != flag || nexflag != exflag) {
                     if (nflg != flag)
@@ -3015,10 +3239,22 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         wgs->fullscr_on_max = true;
         break;
       case WM_MOVE:
+        if (wgs->tabbed) {
+            if (!tab_background(wgs) && wgs->term)
+                term_notify_window_pos(wgs->term, LOWORD(lParam), HIWORD(lParam));
+            return 0;
+        }
         term_notify_window_pos(wgs->term, LOWORD(lParam), HIWORD(lParam));
         sys_cursor_update(wgs);
         break;
       case WM_SIZE:
+        if (wgs->tabbed) {
+#ifdef PUTTY_TABBED_GUI
+            if (wParam != SIZE_MINIMIZED)
+                win_tab_reconcile(wgs);
+#endif
+            return 0;
+        }
         resize_action = conf_get_int(wgs->conf, CONF_resize_action);
         term_notify_minimised(wgs->term, wParam == SIZE_MINIMIZED);
         {
@@ -3119,6 +3355,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
       case WM_DPICHANGED:
         wgs->dpi_info.cur_dpi.x = LOWORD(wParam);
         wgs->dpi_info.cur_dpi.y = HIWORD(wParam);
+        if (wgs->tabbed) {
+            deinit_fonts(wgs);
+            init_fonts(wgs, 0, 0);
+#ifdef PUTTY_TABBED_GUI
+            win_tab_reconcile(wgs);
+#endif
+            if (wgs->term)
+                term_invalidate(wgs->term);
+            return 0;
+        }
         wgs->dpi_info.new_wnd_rect = *(RECT*)(lParam);
         reset_window(wgs, 3);
         return 0;
@@ -3229,6 +3475,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
       case WM_SYSKEYDOWN:
       case WM_KEYUP:
       case WM_SYSKEYUP:
+        if (tab_background(wgs))
+            return 0;
         /*
          * Add the scan code and keypress timing to the random
          * number noise.
@@ -3283,6 +3531,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         sys_cursor_update(wgs);
         break;
       case WM_IME_STARTCOMPOSITION: {
+        if (tab_background(wgs))
+            return 0;
         HIMC hImc = ImmGetContext(hwnd);
         ImmSetCompositionFont(hImc, &wgs->lfont);
         ImmReleaseContext(hwnd, hImc);
@@ -3293,6 +3543,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         int n;
         char *buff;
 
+        if (tab_background(wgs))
+            return 0;
         if (osPlatformId == VER_PLATFORM_WIN32_WINDOWS ||
             osPlatformId == VER_PLATFORM_WIN32s)
             break; /* no Unicode */
@@ -3337,6 +3589,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
       }
 
       case WM_IME_CHAR:
+        if (tab_background(wgs))
+            return 0;
         if (wParam & 0xFF00) {
             char buf[2];
 
@@ -3351,6 +3605,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         return (0);
       case WM_CHAR:
       case WM_SYSCHAR:
+        if (tab_background(wgs))
+            return 0;
         /*
          * Nevertheless, we are prepared to deal with WM_CHAR
          * messages, should they crop up. So if someone wants to
@@ -3381,7 +3637,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         if (conf_get_bool(wgs->conf, CONF_system_colour)) {
             /* Refresh palette from system colours. */
             term_notify_palette_changed(wgs->term);
-            init_palette(wgs);
+            replace_palette(wgs);
             /* Force a repaint of the terminal window. */
             term_invalidate(wgs->term);
         }
@@ -4049,8 +4305,10 @@ static void wintw_draw_trust_sigil(TermWin *tw, int x, int y)
     x += wgs->offset_width;
     y += wgs->offset_height;
 
-    DrawIconEx(wgs->wintw_hdc, x, y, trust_icon,
-               wgs->font_width * 2, wgs->font_height, 0, NULL, DI_NORMAL);
+    if (wgs->trust_icon != NULL &&
+        wgs->trust_icon != INVALID_HANDLE_VALUE)
+        DrawIconEx(wgs->wintw_hdc, x, y, wgs->trust_icon,
+                   wgs->font_width * 2, wgs->font_height, 0, NULL, DI_NORMAL);
 }
 
 /* This function gets the actual width of a character in the normal font.
@@ -4830,6 +5088,13 @@ static void wintw_set_title(TermWin *tw, const char *title, int codepage)
     }
     sfree(wgs->window_name);
     wgs->window_name = new_window_name;
+#ifdef PUTTY_TABBED_GUI
+    if (wgs->tabbed) {
+        if (wgs->app)
+            win_app_note_title(wgs->app, wgs);
+        return;
+    }
+#endif
     if (conf_get_bool(wgs->conf, CONF_win_name_always) ||
         !IsIconic(wgs->term_hwnd))
         sw_SetWindowText(wgs->term_hwnd, wgs->window_name);
@@ -4845,8 +5110,12 @@ static void wintw_set_icon_title(TermWin *tw, const char *title, int codepage)
     }
     sfree(wgs->icon_name);
     wgs->icon_name = new_icon_name;
+#ifdef PUTTY_TABBED_GUI
+    if (wgs->tabbed)
+        return;
+#endif
     if (!conf_get_bool(wgs->conf, CONF_win_name_always) &&
-        IsIconic(wgs->term_hwnd))
+        IsIconic(tab_outer(wgs)))
         sw_SetWindowText(wgs->term_hwnd, wgs->icon_name);
 }
 
@@ -4897,6 +5166,35 @@ static void init_palette(WinGuiSeat *wgs)
     wgs->logpal->palNumEntries = OSC4_NCOLOURS;
     for (unsigned i = 0; i < OSC4_NCOLOURS; i++)
         wgs->logpal->palPalEntry[i].peFlags = PC_NOCOLLAPSE;
+}
+
+static void free_palette(WinGuiSeat *wgs)
+{
+    if (!wgs)
+        return;
+    if (wgs->pal) {
+        DeleteObject(wgs->pal);
+        wgs->pal = NULL;
+    }
+    if (wgs->logpal) {
+        sfree(wgs->logpal);
+        wgs->logpal = NULL;
+    }
+}
+
+static void replace_palette(WinGuiSeat *wgs)
+{
+    if (!wgs)
+        return;
+    free_palette(wgs);
+    wgs->tried_pal = false;
+    wgs->colorref_modifier = 0;
+    init_palette(wgs);
+    if (wgs->term) {
+        const rgb *composite = term_get_palette(wgs->term);
+        if (composite)
+            wintw_palette_set(&wgs->termwin, 0, OSC4_NCOLOURS, composite);
+    }
 }
 
 static void wintw_palette_set(TermWin *tw, unsigned start,
@@ -5435,6 +5733,7 @@ static void process_clipdata(WinGuiSeat *wgs, HGLOBAL clipdata, bool unicode)
             memcpy(clipboard_contents, p, clipboard_length * sizeof(wchar_t));
             clipboard_contents[clipboard_length] = L'\0';
             term_do_paste(wgs->term, clipboard_contents, clipboard_length);
+            GlobalUnlock(clipdata);
         }
     } else {
         char *s = GlobalLock(clipdata);
@@ -5448,6 +5747,7 @@ static void process_clipdata(WinGuiSeat *wgs, HGLOBAL clipdata, bool unicode)
             clipboard_length = i - 1;
             clipboard_contents[clipboard_length] = L'\0';
             term_do_paste(wgs->term, clipboard_contents, clipboard_length);
+            GlobalUnlock(clipdata);
         }
     }
 
@@ -5458,6 +5758,14 @@ static void wintw_clip_request_paste(TermWin *tw, int clipboard)
 {
     WinGuiSeat *wgs = container_of(tw, WinGuiSeat, termwin);
     assert(clipboard == CLIP_SYSTEM);
+
+#ifdef PUTTY_TABBED_GUI
+    if (wgs->tabbed && wgs->app) {
+        win_app_request_paste(wgs->app, wgs->tab_id,
+                               wgs->attempt_generation, wgs->activation_epoch);
+        return;
+    }
+#endif
 
     /*
      * I always thought pasting was synchronous in Windows; the
@@ -5515,7 +5823,10 @@ void nonfatal(const char *fmt, ...)
     va_end(ap);
     show_mouseptr(NULL, true);
     title = dupprintf("%s Error", appname);
-    MessageBox(find_window_for_msgbox(), message, title, MB_ICONERROR | MB_OK);
+    if (win_modeless_notice_dispatch)
+        win_modeless_notice_dispatch(title, message);
+    else
+        MessageBox(find_window_for_msgbox(), message, title, MB_ICONERROR | MB_OK);
     sfree(message);
     sfree(title);
 }
@@ -5670,12 +5981,21 @@ static void wintw_bell(TermWin *tw, int mode)
 static void wintw_set_minimised(TermWin *tw, bool minimised)
 {
     WinGuiSeat *wgs = container_of(tw, WinGuiSeat, termwin);
-    if (IsIconic(wgs->term_hwnd)) {
+#ifdef PUTTY_TABBED_GUI
+    if (wgs->tabbed) {
+        win_app_request_frame(wgs->app, wgs, WIN_FRAME_MINIMISE, minimised, 0);
+        return;
+    }
+#endif
+    if (tab_background(wgs))
+        return;
+    HWND outer = tab_outer(wgs);
+    if (IsIconic(outer)) {
         if (!minimised)
-            ShowWindow(wgs->term_hwnd, SW_RESTORE);
+            ShowWindow(outer, SW_RESTORE);
     } else {
         if (minimised)
-            ShowWindow(wgs->term_hwnd, SW_MINIMIZE);
+            ShowWindow(outer, SW_MINIMIZE);
     }
 }
 
@@ -5685,13 +6005,23 @@ static void wintw_set_minimised(TermWin *tw, bool minimised)
 static void wintw_move(TermWin *tw, int x, int y)
 {
     WinGuiSeat *wgs = container_of(tw, WinGuiSeat, termwin);
+#ifdef PUTTY_TABBED_GUI
+    if (wgs->tabbed) {
+        win_app_request_frame(wgs->app, wgs, WIN_FRAME_MOVE, x, y);
+        return;
+    }
+#endif
     int resize_action = conf_get_int(wgs->conf, CONF_resize_action);
+    if (tab_background(wgs))
+        return;
+    HWND outer = tab_outer(wgs);
     if (resize_action == RESIZE_DISABLED ||
         resize_action == RESIZE_FONT ||
-        IsZoomed(wgs->term_hwnd))
+        IsZoomed(outer))
         return;
 
-    SetWindowPos(wgs->term_hwnd, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+    SetWindowPos(outer, NULL, x, y, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 /*
@@ -5701,10 +6031,18 @@ static void wintw_move(TermWin *tw, int x, int y)
 static void wintw_set_zorder(TermWin *tw, bool top)
 {
     WinGuiSeat *wgs = container_of(tw, WinGuiSeat, termwin);
+#ifdef PUTTY_TABBED_GUI
+    if (wgs->tabbed) {
+        win_app_request_frame(wgs->app, wgs, WIN_FRAME_ZORDER, top, 0);
+        return;
+    }
+#endif
+    if (tab_background(wgs))
+        return;
     if (conf_get_bool(wgs->conf, CONF_alwaysontop))
         return;                        /* ignore */
-    SetWindowPos(wgs->term_hwnd, top ? HWND_TOP : HWND_BOTTOM, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE);
+    SetWindowPos(tab_outer(wgs), top ? HWND_TOP : HWND_BOTTOM, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
 /*
@@ -5723,12 +6061,21 @@ static void wintw_refresh(TermWin *tw)
 static void wintw_set_maximised(TermWin *tw, bool maximised)
 {
     WinGuiSeat *wgs = container_of(tw, WinGuiSeat, termwin);
-    if (IsZoomed(wgs->term_hwnd)) {
+#ifdef PUTTY_TABBED_GUI
+    if (wgs->tabbed) {
+        win_app_request_frame(wgs->app, wgs, WIN_FRAME_MAXIMISE, maximised, 0);
+        return;
+    }
+#endif
+    if (tab_background(wgs))
+        return;
+    HWND outer = tab_outer(wgs);
+    if (IsZoomed(outer)) {
         if (!maximised)
-            ShowWindow(wgs->term_hwnd, SW_RESTORE);
+            ShowWindow(outer, SW_RESTORE);
     } else {
         if (maximised)
-            ShowWindow(wgs->term_hwnd, SW_MAXIMIZE);
+            ShowWindow(outer, SW_MAXIMIZE);
     }
 }
 
@@ -5737,9 +6084,13 @@ static void wintw_set_maximised(TermWin *tw, bool maximised)
  */
 static bool is_full_screen(WinGuiSeat *wgs)
 {
-    if (!IsZoomed(wgs->term_hwnd))
+#ifdef PUTTY_TABBED_GUI
+    if (wgs->tabbed) return win_app_is_fullscreen(wgs->app);
+#endif
+    HWND outer = tab_outer(wgs);
+    if (!IsZoomed(outer))
         return false;
-    if (GetWindowLongPtr(wgs->term_hwnd, GWL_STYLE) & WS_CAPTION)
+    if (GetWindowLongPtr(outer, GWL_STYLE) & WS_CAPTION)
         return false;
     return true;
 }
@@ -5808,27 +6159,32 @@ static bool get_workingarea_rect(WinGuiSeat *wgs, RECT *ss)
  */
 static void make_full_screen(WinGuiSeat *wgs)
 {
+    if (wgs->tabbed) return; /* WinApp exclusively owns frame transitions. */
     DWORD style;
     RECT ss;
 
-    assert(IsZoomed(wgs->term_hwnd));
+    HWND outer = tab_outer(wgs);
+    assert(IsZoomed(outer));
 
     if (is_full_screen(wgs))
         return;
 
     /* Remove the window furniture. */
-    style = GetWindowLongPtr(wgs->term_hwnd, GWL_STYLE);
+    style = GetWindowLongPtr(outer, GWL_STYLE);
     style &= ~(WS_CAPTION | WS_BORDER | WS_THICKFRAME);
-    if (conf_get_bool(wgs->conf, CONF_scrollbar_in_fullscreen))
-        style |= WS_VSCROLL;
-    else
-        style &= ~WS_VSCROLL;
-    SetWindowLongPtr(wgs->term_hwnd, GWL_STYLE, style);
+    if (!wgs->tabbed) {
+        if (conf_get_bool(wgs->conf, CONF_scrollbar_in_fullscreen))
+            style |= WS_VSCROLL;
+        else
+            style &= ~WS_VSCROLL;
+    }
+    SetWindowLongPtr(outer, GWL_STYLE, style);
 
     /* Resize ourselves to exactly cover the nearest monitor. */
     get_fullscreen_rect(wgs, &ss);
-    SetWindowPos(wgs->term_hwnd, HWND_TOP, ss.left, ss.top,
-                 ss.right - ss.left, ss.bottom - ss.top, SWP_FRAMECHANGED);
+    SetWindowPos(outer, HWND_TOP, ss.left, ss.top,
+                 ss.right - ss.left, ss.bottom - ss.top,
+                 SWP_FRAMECHANGED | SWP_NOACTIVATE);
 
     /* We may have changed size as a result */
 
@@ -5848,24 +6204,28 @@ static void make_full_screen(WinGuiSeat *wgs)
  */
 static void clear_full_screen(WinGuiSeat *wgs)
 {
+    if (wgs->tabbed) return; /* WinApp exclusively owns frame transitions. */
     DWORD oldstyle, style;
 
+    HWND outer = tab_outer(wgs);
     /* Reinstate the window furniture. */
-    style = oldstyle = GetWindowLongPtr(wgs->term_hwnd, GWL_STYLE);
+    style = oldstyle = GetWindowLongPtr(outer, GWL_STYLE);
     style |= WS_CAPTION | WS_BORDER;
     if (conf_get_int(wgs->conf, CONF_resize_action) == RESIZE_DISABLED)
         style &= ~WS_THICKFRAME;
     else
         style |= WS_THICKFRAME;
-    if (conf_get_bool(wgs->conf, CONF_scrollbar))
-        style |= WS_VSCROLL;
-    else
-        style &= ~WS_VSCROLL;
+    if (!wgs->tabbed) {
+        if (conf_get_bool(wgs->conf, CONF_scrollbar))
+            style |= WS_VSCROLL;
+        else
+            style &= ~WS_VSCROLL;
+    }
     if (style != oldstyle) {
-        SetWindowLongPtr(wgs->term_hwnd, GWL_STYLE, style);
-        SetWindowPos(wgs->term_hwnd, NULL, 0, 0, 0, 0,
+        SetWindowLongPtr(outer, GWL_STYLE, style);
+        SetWindowPos(outer, NULL, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
-                     SWP_FRAMECHANGED);
+                     SWP_NOACTIVATE | SWP_FRAMECHANGED);
     }
 
     /* Untick the menu item in the System and context menus. */
@@ -5882,15 +6242,74 @@ static void clear_full_screen(WinGuiSeat *wgs)
  */
 static void flip_full_screen(WinGuiSeat *wgs)
 {
+#ifdef PUTTY_TABBED_GUI
+    if (wgs->tabbed) {
+        win_app_request_fullscreen(wgs->app, wgs);
+        return;
+    }
+#endif
+    if (tab_background(wgs))
+        return;
+    HWND outer = tab_outer(wgs);
     if (is_full_screen(wgs)) {
-        ShowWindow(wgs->term_hwnd, SW_RESTORE);
-    } else if (IsZoomed(wgs->term_hwnd)) {
+        clear_full_screen(wgs);
+        ShowWindow(outer, SW_RESTORE);
+    } else if (IsZoomed(outer)) {
         make_full_screen(wgs);
     } else {
-        SendMessage(wgs->term_hwnd, WM_FULLSCR_ON_MAX, 0, 0);
-        ShowWindow(wgs->term_hwnd, SW_MAXIMIZE);
+        wgs->fullscr_on_max = true;
+        ShowWindow(outer, SW_MAXIMIZE);
     }
 }
+
+void win_tab_frame_sized(WinGuiSeat *wgs)
+{
+    if (!wgs || wgs->tabbed || !wgs->fullscr_on_max)
+        return;
+    HWND outer = tab_outer(wgs);
+    if (!IsZoomed(outer))
+        return;
+    wgs->fullscr_on_max = false;
+    make_full_screen(wgs);
+}
+
+#ifdef PUTTY_TABBED_GUI
+void win_tab_apply_reconfig(WinGuiSeat *wgs, Conf *accepted)
+{
+    if (!wgs || !accepted || wgs->destroying)
+        return;
+    bool system_colour_changed =
+        conf_get_bool(wgs->conf, CONF_system_colour) !=
+        conf_get_bool(accepted, CONF_system_colour);
+    Conf *prev = conf_copy(wgs->conf);
+    if (wgs->term)
+        term_pre_reconfig(wgs->term, wgs->conf);
+    if (wgs->source_conf)
+        conf_free(wgs->source_conf);
+    wgs->source_conf = conf_copy(accepted);
+    win_tab_apply_runtime(wgs);
+    conf_cache_data(wgs);
+    if (wgs->logctx)
+        log_reconfig(wgs->logctx, wgs->conf);
+    if (wgs->ldisc) {
+        ldisc_configure(wgs->ldisc, wgs->conf);
+        ldisc_echoedit_update(wgs->ldisc);
+    }
+    if (wgs->term) {
+        term_reconfig(wgs->term, wgs->conf);
+        setup_clipboards(wgs->term, wgs->conf);
+        if (system_colour_changed)
+            term_notify_palette_changed(wgs->term);
+    }
+    replace_palette(wgs);
+    deinit_fonts(wgs);
+    init_fonts(wgs, 0, 0);
+    if (wgs->backend)
+        backend_reconfig(wgs->backend, wgs->conf);
+    InvalidateRect(wgs->term_hwnd, NULL, true);
+    conf_free(prev);
+}
+#endif
 
 static size_t win_seat_output(Seat *seat, SeatOutputType type,
                               const void *data, size_t len)
@@ -5915,9 +6334,20 @@ static SeatPromptResult win_seat_get_userpass_input(Seat *seat, prompts_t *p)
 {
     WinGuiSeat *wgs = container_of(seat, WinGuiSeat, seat);
     SeatPromptResult spr;
-    spr = cmdline_get_passwd_input(p, &wgs->cmdline_get_passwd_state, true);
+#ifdef PUTTY_TABBED_GUI
+    if (wgs->tabbed)
+        spr = cmdline_get_passwd_input_explicit(
+            p, &wgs->cmdline_get_passwd_state,
+            &wgs->cmdline_password_local, false);
+    else
+#endif
+        spr = cmdline_get_passwd_input(p, &wgs->cmdline_get_passwd_state, true);
     if (spr.kind == SPRK_INCOMPLETE)
         spr = term_get_userpass_input(wgs->term, p);
+#ifdef PUTTY_TABBED_GUI
+    if (wgs->tabbed && spr.kind == SPRK_USER_ABORT)
+        wgs->user_cancelled = true;
+#endif
     return spr;
 }
 
@@ -5948,3 +6378,628 @@ static bool win_seat_get_window_pixel_size(Seat *seat, int *x, int *y)
     *y = r.bottom - r.top;
     return true;
 }
+
+#ifdef PUTTY_TABBED_GUI
+static uint64_t next_tab_id = 1;
+
+static void win_tab_apply_runtime(WinGuiSeat *wgs)
+{
+    if (!wgs || !wgs->source_conf)
+        return;
+    if (wgs->conf)
+        conf_free(wgs->conf);
+    wgs->conf = conf_copy(wgs->source_conf);
+    prepare_session(wgs->conf);
+    win_tab_resolve_filename(wgs, CONF_keyfile);
+    win_tab_resolve_filename(wgs, CONF_detached_cert);
+    win_tab_resolve_filename(wgs, CONF_ssh_gss_custom);
+    win_tab_resolve_filename(wgs, CONF_bell_wavefile);
+    win_tab_resolve_filename(wgs, CONF_logfilename);
+    win_tab_resolve_filename(wgs, CONF_xauthfile);
+}
+
+static void win_tab_resolve_filename(WinGuiSeat *wgs, int key)
+{
+    Filename *fn = conf_get_filename(wgs->conf, key);
+    if (!fn)
+        return;
+    const wchar_t *text = filename_to_wstr(fn);
+    if (!text || !text[0])
+        return;
+    wchar_t *wide = dupwcs(text);
+    wchar_t *full = win_launch_absolutise(wgs->launch_ctx, wide);
+    Filename *resolved = filename_from_wstr(full);
+    conf_set_filename(wgs->conf, key, resolved);
+    filename_free(resolved);
+    sfree(full);
+    sfree(wide);
+}
+
+
+const char *win_tab_saved_session_at(unsigned cmd)
+{
+    if (cmd < IDM_SAVED_MIN || cmd >= IDM_SAVED_MAX)
+        return NULL;
+    unsigned sessno = ((cmd - IDM_SAVED_MIN) / MENU_SAVED_STEP) + 1;
+    if ((int)sessno >= sesslist.nsessions || !sesslist.sessions)
+        return NULL;
+    return sesslist.sessions[sessno];
+}
+
+void win_tab_fill_saved_menu(HMENU menu)
+{
+    while (DeleteMenu(menu, 0, MF_BYPOSITION))
+        ;
+    get_sesslist(&sesslist, false);
+    get_sesslist(&sesslist, true);
+    if (sesslist.nsessions <= 1) {
+        AppendMenuA(menu, MF_GRAYED, IDM_SAVED_MIN, "(No saved sessions)");
+        return;
+    }
+    for (int i = 1; i < sesslist.nsessions; i++) {
+        AppendMenuA(menu, MF_ENABLED,
+                    IDM_SAVED_MIN + (i - 1) * MENU_SAVED_STEP,
+                    sesslist.sessions[i]);
+    }
+}
+
+WinGuiSeat *win_tab_create(WinApp *app, HWND parent, Conf *conf,
+                           WinLaunchContext *ctx, char *password,
+                           const char *demo_input, const wchar_t *demo_output,
+                           char **err)
+{
+    if (err)
+        *err = NULL;
+    WinGuiSeat *wgs = snew(WinGuiSeat);
+    memset(wgs, 0, sizeof(*wgs));
+    wgs->trust_icon = INVALID_HANDLE_VALUE;
+    wgs->app = app;
+    wgs->tabbed = true;
+    wgs->dbltime = GetDoubleClickTime();
+    wgs->demo_null = demo_input != NULL;
+    wgs->prompt_fns = win_tab_prompt_fns();
+    if (next_tab_id == 0) {
+        if (err)
+            *err = dupstr("PuTTY cannot allocate another tab id");
+        if (password) {
+            smemclr(password, strlen(password));
+            sfree(password);
+        }
+        sfree(wgs);
+        return NULL;
+    }
+    wgs->tab_id = next_tab_id++;
+    if (next_tab_id == 0)
+        next_tab_id = 0; /* further allocations fail; this id stays unique */
+    wgs->launch_ctx = win_launch_context_dup(ctx);
+    wgs->cmdline_password_local = password;
+    wgs->source_conf = conf_copy(conf);
+    wgs->conf = conf_copy(conf);
+    prepare_session(wgs->conf);
+    win_tab_resolve_filename(wgs, CONF_keyfile);
+    win_tab_resolve_filename(wgs, CONF_detached_cert);
+    win_tab_resolve_filename(wgs, CONF_ssh_gss_custom);
+    win_tab_resolve_filename(wgs, CONF_bell_wavefile);
+    win_tab_resolve_filename(wgs, CONF_logfilename);
+    win_tab_resolve_filename(wgs, CONF_xauthfile);
+    wgs_link(wgs);
+    wgs->seat.vt = &win_seat_vt;
+    wgs->logpolicy.vt = &win_gui_logpolicy_vt;
+    wgs->termwin.vt = &windows_termwin_vt;
+    wgs->caret_x = wgs->caret_y = -1;
+    wgs->busy_status = BUSY_NOT;
+    memset(&wgs->ucsdata, 0, sizeof(wgs->ucsdata));
+    conf_cache_data(wgs);
+    wgs->font_width = 10;
+    wgs->font_height = 20;
+    wgs->extra_width = wgs->extra_height = 0;
+    wgs->window_name = dupwcs(L"Terminal");
+    wgs->icon_name = dupwcs(L"Terminal");
+    int style = WS_CHILD | WS_CLIPSIBLINGS;
+    DWORD exstyle = 0;
+    if (conf_get_bool(wgs->conf, CONF_scrollbar))
+        style |= WS_VSCROLL;
+    if (conf_get_bool(wgs->conf, CONF_sunken_edge))
+        exstyle |= WS_EX_CLIENTEDGE;
+    wgs->term_hwnd = CreateWindowExW(
+        exstyle, terminal_window_class_w(), L"Terminal",
+        style, 0, 0, 100, 100, parent, NULL, hinst, wgs);
+    if (!wgs->term_hwnd) {
+        if (err)
+            *err = dupprintf("Unable to create terminal window: %s",
+                             win_strerror(GetLastError()));
+        wgs_unlink(wgs);
+        conf_free(wgs->conf);
+        if (wgs->source_conf)
+            conf_free(wgs->source_conf);
+        win_launch_context_free(wgs->launch_ctx);
+        if (wgs->cmdline_password_local) {
+            smemclr(wgs->cmdline_password_local,
+                    strlen(wgs->cmdline_password_local));
+            sfree(wgs->cmdline_password_local);
+        }
+        sfree(wgs->window_name);
+        sfree(wgs->icon_name);
+        sfree(wgs);
+        return NULL;
+    }
+    SetWindowLongPtr(wgs->term_hwnd, GWLP_USERDATA, (LONG_PTR)wgs);
+    init_dpi_info(wgs);
+    init_fonts(wgs, 0, 0);
+    init_palette(wgs);
+    wgs->term = term_init(wgs->conf, &wgs->ucsdata, &wgs->termwin);
+    term_set_userpass_charset(
+        wgs->term,
+        wgs->launch_ctx && wgs->launch_ctx->legacy_charset ? 2 : 1);
+    setup_clipboards(wgs->term, wgs->conf);
+    wgs->logctx = log_init(&wgs->logpolicy, wgs->conf);
+    term_provide_logctx(wgs->term, wgs->logctx);
+    term_size(wgs->term, conf_get_int(wgs->conf, CONF_height),
+              conf_get_int(wgs->conf, CONF_width),
+              conf_get_int(wgs->conf, CONF_savelines));
+    if (demo_input && demo_input[0])
+        term_data(wgs->term, demo_input, strlen(demo_input));
+    if (demo_output && demo_output[0])
+        win_app_schedule_demo(app, wgs, demo_output, wgs->launch_ctx);
+    build_session_menus(wgs);
+    wgs->initialising_backend = true;
+    start_backend(wgs);
+    wgs->initialising_backend = false;
+    if (wgs->fatal_seen)
+        win_app_on_remote_exit(wgs->app, wgs);
+    return wgs;
+}
+
+void win_tab_destroy(WinGuiSeat *wgs)
+{
+    if (!wgs || wgs->destroying)
+        return;
+    wgs->destroying = true;
+    wgs->attempt_generation++;
+    delete_callbacks_for_context(wgs);
+    expire_timer_context(wgs);
+    if (wgs->ldisc) {
+        ldisc_free(wgs->ldisc);
+        wgs->ldisc = NULL;
+    }
+    if (wgs->term)
+        term_provide_backend(wgs->term, NULL);
+    if (wgs->backend) {
+        backend_free(wgs->backend);
+        wgs->backend = NULL;
+    }
+    if (wgs->popup_menus[CTXMENU].menu) {
+        DestroyMenu(wgs->popup_menus[CTXMENU].menu);
+        wgs->popup_menus[CTXMENU].menu = NULL;
+        wgs->savedsess_menu = NULL;
+    }
+    if (wgs->term_hwnd)
+        DestroyWindow(wgs->term_hwnd);
+    wgs->term_hwnd = NULL;
+    if (wgs->term) {
+        term_free(wgs->term);
+        wgs->term = NULL;
+    }
+    delete_callbacks_for_context(wgs);
+    expire_timer_context(wgs);
+    if (wgs->logctx) {
+        log_free(wgs->logctx);
+        wgs->logctx = NULL;
+    }
+    win_eventlog_free(wgs);
+    deinit_fonts(wgs);
+    free_palette(wgs);
+    if (wgs->cmdline_password_local) {
+        smemclr(wgs->cmdline_password_local, strlen(wgs->cmdline_password_local));
+        sfree(wgs->cmdline_password_local);
+        wgs->cmdline_password_local = NULL;
+    }
+    wgs->cmdline_get_passwd_state = cmdline_get_passwd_input_state_new;
+    win_launch_context_free(wgs->launch_ctx);
+    wgs->launch_ctx = NULL;
+    sfree(wgs->fatal_message);
+    sfree(wgs->window_name);
+    sfree(wgs->icon_name);
+    if (wgs->source_conf)
+        conf_free(wgs->source_conf);
+    if (wgs->conf)
+        conf_free(wgs->conf);
+    wgs_unlink(wgs);
+    smemclr(wgs, sizeof(*wgs));
+    sfree(wgs);
+}
+
+void win_tab_activate(WinGuiSeat *wgs, bool active)
+{
+    if (!wgs || !wgs->term_hwnd)
+        return;
+    if (active)
+        wgs->activation_epoch++;
+    ShowWindow(wgs->term_hwnd, active ? SW_SHOW : SW_HIDE);
+    if (wgs->term)
+        term_set_focus(wgs->term, active);
+#ifdef PUTTY_TABBED_GUI
+    /* Geometry and resize application is centralized in app_activate at root. */
+#endif
+}
+
+void win_tab_fit_grid(WinGuiSeat *wgs)
+{
+    if (!wgs || !wgs->term || !wgs->term_hwnd)
+        return;
+    RECT rc;
+    GetClientRect(wgs->term_hwnd, &rc);
+    int border = conf_get_int(wgs->conf, CONF_window_border);
+    int fw = max(1, (rc.right - 2 * border) / max(1, wgs->term->cols));
+    int fh = max(1, (rc.bottom - 2 * border) / max(1, wgs->term->rows));
+    if (fw != wgs->font_width || fh != wgs->font_height) {
+        deinit_fonts(wgs);
+        init_fonts(wgs, fw, fh);
+    }
+    recompute_window_offset(wgs);
+    term_invalidate(wgs->term);
+}
+
+void win_tab_refresh_system_palette(WinGuiSeat *wgs)
+{
+    if (!wgs || !wgs->term || !wgs->conf)
+        return;
+    if (!conf_get_bool(wgs->conf, CONF_system_colour))
+        return;
+    term_notify_palette_changed(wgs->term);
+    replace_palette(wgs);
+    term_invalidate(wgs->term);
+}
+
+void win_tab_reinit_dpi(WinGuiSeat *wgs, int xdpi, int ydpi)
+{
+    if (!wgs)
+        return;
+    wgs->dpi_info.cur_dpi.x = xdpi;
+    wgs->dpi_info.cur_dpi.y = ydpi;
+    deinit_fonts(wgs);
+    init_fonts(wgs, 0, 0);
+}
+
+void win_tab_reconcile(WinGuiSeat *wgs)
+{
+    if (!wgs || !wgs->term || !wgs->term_hwnd ||
+        wgs->font_width <= 0 || wgs->font_height <= 0 || wgs->in_reconcile)
+        return;
+    if (wgs->geometry_commit_in_progress || wgs->dpi_geometry_suppressed)
+        return;
+    wgs->in_reconcile = true;
+    RECT rc;
+    GetClientRect(wgs->term_hwnd, &rc);
+    int border = conf_get_int(wgs->conf, CONF_window_border);
+    int action = conf_get_int(wgs->conf, CONF_resize_action);
+    HWND outer = tab_outer(wgs);
+    bool zoomed_or_full = outer && (IsZoomed(outer) || is_full_screen(wgs));
+    if (wgs->preserve_accepted_grid) {
+        /* Inactive background Apply locked the terminal grid; protect it from
+         * font fitting or terminal resize while recalculating window offset. */
+    } else if (action == RESIZE_FONT ||
+        (action == RESIZE_EITHER && (is_alt_pressed() || zoomed_or_full))) {
+        int fw = max(1, (rc.right - 2 * border) / max(1, wgs->term->cols));
+        int fh = max(1, (rc.bottom - 2 * border) / max(1, wgs->term->rows));
+        if (fw != wgs->font_width || fh != wgs->font_height) {
+            deinit_fonts(wgs);
+            init_fonts(wgs, fw, fh);
+        }
+    } else if (action != RESIZE_DISABLED) {
+        int cols = max(1, (rc.right - 2 * border) / wgs->font_width);
+        int rows = max(1, (rc.bottom - 2 * border) / wgs->font_height);
+        if (cols != wgs->term->cols || rows != wgs->term->rows)
+            term_size(wgs->term, rows, cols,
+                      conf_get_int(wgs->conf, CONF_savelines));
+    }
+    recompute_window_offset(wgs);
+    term_invalidate(wgs->term);
+    wgs->in_reconcile = false;
+}
+
+char *win_tab_render_client(WinGuiSeat *wgs, Filename *outfile)
+{
+    if (!wgs || !wgs->term || !wgs->term_hwnd || !outfile)
+        return dupprintf("Invalid tab terminal or output file");
+
+    RECT rc;
+    GetClientRect(wgs->term_hwnd, &rc);
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    if (w <= 0 || h <= 0)
+        return dupprintf("Terminal client area has zero size (%dx%d)", w, h);
+
+    HDC screen_dc = GetDC(NULL);
+    if (!screen_dc)
+        return dupprintf("GetDC(NULL) failed");
+    HDC mem_dc = CreateCompatibleDC(screen_dc);
+    if (!mem_dc) {
+        ReleaseDC(NULL, screen_dc);
+        return dupprintf("CreateCompatibleDC failed");
+    }
+
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void *bits = NULL;
+    HBITMAP dib = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    ReleaseDC(NULL, screen_dc);
+    if (!dib) {
+        DeleteDC(mem_dc);
+        return dupprintf("CreateDIBSection failed");
+    }
+
+    HGDIOBJ old_bm = SelectObject(mem_dc, dib);
+
+    const rgb *composite = term_get_palette(wgs->term);
+    if (composite)
+        win_palette_set(&wgs->termwin, 0, OSC4_NCOLOURS, composite);
+
+    COLORREF bg_color = wgs->colours[ATTR_DEFBG >> ATTR_BGSHIFT];
+    HBRUSH bg_brush = CreateSolidBrush(bg_color);
+    RECT fill_rc = {0, 0, w, h};
+    FillRect(mem_dc, &fill_rc, bg_brush);
+    DeleteObject(bg_brush);
+
+    int saved_dc = SaveDC(mem_dc);
+    HDC old_hdc = wgs->wintw_hdc;
+    wgs->wintw_hdc = mem_dc;
+
+    term_paint(wgs->term, 0, 0, wgs->term->cols - 1, wgs->term->rows - 1, true);
+
+    wgs->wintw_hdc = old_hdc;
+    RestoreDC(mem_dc, saved_dc);
+
+    char *err = write_dib_bitmap(mem_dc, dib, w, h, outfile);
+
+    SelectObject(mem_dc, old_bm);
+    DeleteObject(dib);
+    DeleteDC(mem_dc);
+
+    term_invalidate(wgs->term);
+    return err;
+}
+
+void win_tab_fit(WinGuiSeat *wgs, int x, int y, int w, int h)
+{
+    if (!wgs || !wgs->term_hwnd)
+        return;
+    SetWindowPos(wgs->term_hwnd, NULL, x, y, w, h, SWP_NOZORDER);
+    RECT outer, client;
+    GetWindowRect(wgs->term_hwnd, &outer);
+    GetClientRect(wgs->term_hwnd, &client);
+    int border = conf_get_int(wgs->conf, CONF_window_border);
+    wgs->extra_width = outer.right - outer.left - client.right + 2 * border;
+    wgs->extra_height = outer.bottom - outer.top - client.bottom + 2 * border;
+    win_tab_reconcile(wgs);
+}
+
+bool win_tab_is_live(WinGuiSeat *wgs)
+{
+    if (!wgs || wgs->destroying)
+        return false;
+    if (wgs->initialising_backend)
+        return true;
+    if (!wgs->backend)
+        return false;
+    /* Still live while the backend has not finished, including
+     * connecting, forwarding and connection sharing. fatal_seen and
+     * pinned do not make a running backend idle. */
+    return backend_exitcode(wgs->backend) < 0;
+}
+
+int win_tab_exitcode(WinGuiSeat *wgs)
+{
+    if (!wgs || !wgs->backend)
+        return -1;
+    return backend_exitcode(wgs->backend);
+}
+
+const wchar_t *win_tab_title(WinGuiSeat *wgs)
+{
+    if (!wgs)
+        return L"PuTTY";
+    if (wgs->window_name && wgs->window_name[0])
+        return wgs->window_name;
+    return L"PuTTY";
+}
+
+uint64_t win_tab_id(WinGuiSeat *wgs)
+{
+    return wgs ? wgs->tab_id : 0;
+}
+
+uint64_t win_tab_generation(WinGuiSeat *wgs)
+{
+    return wgs ? wgs->attempt_generation : 0;
+}
+
+uint64_t win_tab_activation_epoch(WinGuiSeat *wgs)
+{
+    return wgs ? wgs->activation_epoch : 0;
+}
+
+Conf *win_tab_copy_source(WinGuiSeat *wgs)
+{
+    if (!wgs)
+        return NULL;
+    if (wgs->source_conf)
+        return conf_copy(wgs->source_conf);
+    return wgs->conf ? conf_copy(wgs->conf) : NULL;
+}
+
+void win_tab_stop_connection(WinGuiSeat *wgs)
+{
+    if (!wgs)
+        return;
+    if (wgs->ldisc) {
+        ldisc_free(wgs->ldisc);
+        wgs->ldisc = NULL;
+    }
+    if (wgs->term) term_provide_backend(wgs->term, NULL);
+    if (wgs->backend) backend_free(wgs->backend);
+    wgs->backend = NULL;
+    wgs->session_closed = true;
+    for (size_t i = 0; i < lenof(wgs->popup_menus); i++) {
+        HMENU menu = wgs->popup_menus[i].menu;
+        if (!menu) continue;
+        DeleteMenu(menu, IDM_RESTART, MF_BYCOMMAND);
+        InsertMenu(menu, IDM_DUPSESS, MF_BYCOMMAND | MF_ENABLED,
+                   IDM_RESTART, "&Restart Session");
+    }
+}
+
+void win_tab_reset_attempt(WinGuiSeat *wgs)
+{
+    wgs->attempt_generation++;
+    wgs->fatal_seen = false;
+    wgs->error_shown = false;
+    wgs->decision_pending = false;
+    wgs->has_pending_resize = false;
+    wgs->pending_resize_is_reconfig = false;
+    wgs->preserve_accepted_grid = false;
+    wgs->pending_cols = wgs->pending_rows = 0;
+    wgs->user_cancelled = false;
+    wgs->session_started = false;
+    wgs->attention = false;
+    wgs->cmdline_get_passwd_state = cmdline_get_passwd_input_state_new;
+    wgs->pinned = false;
+    if (wgs->cmdline_password_local) {
+        smemclr(wgs->cmdline_password_local, strlen(wgs->cmdline_password_local));
+        sfree(wgs->cmdline_password_local);
+        wgs->cmdline_password_local = NULL;
+    }
+    sfree(wgs->fatal_message);
+    wgs->fatal_message = NULL;
+    wgs->session_closed = false;
+}
+
+void win_tab_restart(WinGuiSeat *wgs)
+{
+    if (!wgs || wgs->backend)
+        return;
+    win_tab_reset_attempt(wgs);
+    if (wgs->term)
+        term_pwron(wgs->term, false);
+    lp_eventlog(&wgs->logpolicy, "----- Session restarted -----");
+    wgs->initialising_backend = true;
+    start_backend(wgs);
+    wgs->initialising_backend = false;
+}
+
+void win_tab_platform_init(void)
+{
+    unicode_window = true;
+    sw_PeekMessage = PeekMessageW;
+    sw_DispatchMessage = DispatchMessageW;
+    sw_DefWindowProc = DefWindowProcW;
+    init_winfuncs();
+    setup_gui_timing();
+}
+
+bool win_tab_main_loop_step(WinApp *app, MSG *msg, DWORD *handle_cursor)
+{
+    win_picker_collect(app);
+    win_app_collect_clipboard(app);
+    win_app_drain(app);
+    HandleWaitList *hwl = get_handle_wait_list();
+    DWORD timeout = INFINITE;
+    if (toplevel_callback_pending() || win_app_busy(app)) timeout = 0;
+    HandleWaitSelectResult sel = handle_wait_select(
+        hwl, hwl ? (size_t)hwl->nhandles : 0, timeout, true, handle_cursor);
+    if (sel.kind == HWSEL_HANDLE) handle_wait_activate(hwl, (int)sel.index);
+    handle_wait_list_free(hwl);
+    if (sel.kind == HWSEL_FAILED) {
+        char *error = dupprintf("PuTTY HANDLE wait failed: %s\n", win_strerror(sel.error));
+        OutputDebugStringA(error);
+        sfree(error);
+        msg->wParam = 1;
+        return false;
+    }
+    for (int batch = 0; batch < 64 &&
+         PeekMessageW(msg, NULL, 0, 0, PM_REMOVE); batch++) {
+        if (msg->message == WM_QUIT) return false;
+        if (win_app_filter_message(app, msg)) continue;
+        HWND logbox = event_log_window();
+        if (logbox && IsWindow(logbox) && IsDialogMessage(logbox, msg)) continue;
+        win_app_dispatch_message(app, msg);
+    }
+    if (!toplevel_callback_running()) run_toplevel_callbacks();
+    return true;
+}
+
+int putty_tabbed_win_main(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
+{
+    (void)prev;
+    (void)show;
+    win_tab_platform_init();
+    sk_init();
+    init_help();
+    HRESULT hr = CoInitialize(NULL);
+    if (hr != S_OK && hr != S_FALSE) {
+        MessageBoxA(NULL, "Failed to initialize COM subsystem",
+                    "PuTTY Fatal Error", MB_OK | MB_ICONEXCLAMATION);
+        return 1;
+    }
+    CmdlineArgList *arglist = cmdline_arg_list_from_GetCommandLineW();
+    char *parse_err = NULL;
+    WinLaunchRequest *req = putty_make_launch_request(arglist, cmdline, &parse_err);
+    if (!req) {
+        MessageBoxA(NULL, parse_err ? parse_err : "Unable to parse the command line",
+                    "PuTTY", MB_ICONERROR | MB_OK);
+        sfree(parse_err);
+        cmdline_arg_list_free(arglist);
+        CoUninitialize();
+        return 1;
+    }
+    char *claim_err = NULL;
+    WinInstanceStatus claimed = win_instance_claim(req, &claim_err);
+    if (claimed == WIN_INSTANCE_FORWARDED) {
+        cmdline_arg_list_free(arglist);
+        CoUninitialize();
+        return 0;
+    }
+    if (claimed == WIN_INSTANCE_FAILED) {
+        MessageBoxA(NULL, claim_err ? claim_err : "Unable to start PuTTY",
+                    "PuTTY", MB_ICONERROR | MB_OK);
+        sfree(claim_err);
+        win_launch_request_free(req);
+        cmdline_arg_list_free(arglist);
+        CoUninitialize();
+        return 1;
+    }
+    win_dlgparam_arm_pickers = win_arm_tab_pickers;
+    WinApp *app = win_app_new(inst);
+    if (!app) {
+        MessageBoxA(NULL, "Unable to create the PuTTY application window",
+                    "PuTTY Fatal Error", MB_OK | MB_ICONERROR);
+        win_dlgparam_arm_pickers = NULL;
+        win_instance_shutdown();
+        cmdline_arg_list_free(arglist);
+        sk_cleanup();
+        shutdown_help();
+        CoUninitialize();
+        return 1;
+    }
+    win_picker_set_notify(win_app_hwnd(app));
+    /* PRIMARY already owns and queued req before releasing the broker. */
+    cmdline_arg_list_free(arglist);
+    MSG msg;
+    memset(&msg, 0, sizeof(msg));
+    static DWORD handle_cursor = 0;
+    while (win_tab_main_loop_step(app, &msg, &handle_cursor)) {}
+    int code = (int)msg.wParam;
+    win_app_shutdown(app);
+    sk_cleanup();
+    shutdown_help();
+    CoUninitialize();
+    return code;
+}
+#endif

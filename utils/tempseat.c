@@ -262,6 +262,18 @@ static SeatPromptResult tempseat_confirm_weak_crypto_primitive(
                 "should never be called on TempSeat");
 }
 
+static bool tempseat_keep_until_backend_ends(Seat *seat)
+{
+    TempSeat *ts = container_of(seat, TempSeat, seat);
+    return seat_keep_until_backend_ends(ts->realseat);
+}
+
+static void tempseat_cancel_prompts(Seat *seat, void *callback_ctx)
+{
+    TempSeat *ts = container_of(seat, TempSeat, seat);
+    seat_cancel_prompts_for_context(ts->realseat, callback_ctx);
+}
+
 static SeatPromptResult tempseat_confirm_weak_cached_hostkey(
     Seat *seat, SeatDialogText *text,
     void (*callback)(void *ctx, SeatPromptResult result), void *ctx)
@@ -358,6 +370,8 @@ static const struct SeatVtable tempseat_vt = {
     .verbose = tempseat_verbose,
     .interactive = tempseat_interactive,
     .get_cursor_position = tempseat_get_cursor_position,
+    .cancel_prompts_for_context = tempseat_cancel_prompts,
+    .keep_until_backend_ends = tempseat_keep_until_backend_ends,
 };
 
 Seat *tempseat_new(Seat *realseat)

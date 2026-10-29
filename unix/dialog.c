@@ -83,6 +83,7 @@ struct dlgparam {
         unsigned char r, g, b;         /* 0-255 */
         bool ok;
     } coloursel_result;
+    int coloursel_index;
     /* `flags' are set to indicate when a GTK signal handler is being called
      * due to automatic processing and should not flag a user event. */
     int flags;
@@ -201,6 +202,7 @@ static void dlg_init(struct dlgparam *dp)
 {
     dp->byctrl = newtree234(uctrl_cmp_byctrl);
     dp->bywidget = newtree234(uctrl_cmp_bywidget);
+    dp->coloursel_index = -1;
     dp->coloursel_result.ok = false;
     dp->window = dp->cancelbutton = NULL;
 #if !GTK_CHECK_VERSION(2,0,0)
@@ -1230,6 +1232,21 @@ bool dlg_coloursel_results(dlgcontrol *ctrl, dlgparam *dp,
         return true;
     } else
         return false;
+}
+
+void dlg_coloursel_start_target(dlgcontrol *ctrl, dlgparam *dp, int index,
+                                int r, int g, int b)
+{
+    dp->coloursel_index = index;
+    dlg_coloursel_start(ctrl, dp, r, g, b);
+}
+
+bool dlg_coloursel_results_target(dlgcontrol *ctrl, dlgparam *dp, int *index,
+                                  int *r, int *g, int *b)
+{
+    if (index)
+        *index = dp->coloursel_index;
+    return dlg_coloursel_results(ctrl, dp, r, g, b);
 }
 
 /* ----------------------------------------------------------------------

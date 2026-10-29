@@ -1996,6 +1996,15 @@ bool winctrl_handle_command(struct dlgparam *dp, UINT msg,
                 sfree(text);
             }
 
+            if (dp->async_file &&
+                dp->async_file(dp, c->base_id, ctrl->fileselect.title,
+                               fn_prev ? filename_to_wstr(fn_prev) : NULL,
+                               ctrl->fileselect.for_writing,
+                               (int)ctrl->fileselect.filter)) {
+                if (fn_prev)
+                    filename_free(fn_prev);
+                break;
+            }
             Filename *fn = request_file(
                 dp->hwnd, ctrl->fileselect.title, fn_prev,
                 ctrl->fileselect.for_writing, NULL, false,
@@ -2053,6 +2062,12 @@ bool winctrl_handle_command(struct dlgparam *dp, UINT msg,
             cf.Flags = (dp->fixed_pitch_fonts ? CF_FIXEDPITCHONLY : 0) |
                 CF_FORCEFONTEXIST | CF_INITTOLOGFONTSTRUCT | CF_SCREENFONTS;
 
+            if (dp->async_font &&
+                dp->async_font(dp, c->base_id, fs->name, fs->height,
+                               fs->charset, fs->isbold,
+                               dp->fixed_pitch_fonts)) {
+                break;
+            }
             if (ChooseFont(&cf)) {
                 fs = fontspec_new(lf.lfFaceName, (lf.lfWeight == FW_BOLD),
                                   cf.iPointSize / 10, lf.lfCharSet);
@@ -2070,8 +2085,9 @@ bool winctrl_handle_command(struct dlgparam *dp, UINT msg,
      * now is the time to generate one.
      */
     if (dp->coloursel_wanted) {
-        static CHOOSECOLOR cc;
-        static DWORD custom[16] = { 0 };    /* zero initialisers */
+        CHOOSECOLOR cc;
+        static DWORD custom[16] = { 0 };    /* process-wide custom palette */
+        memset(&cc, 0, sizeof(cc));
         cc.lStructSize = sizeof(cc);
         cc.hwndOwner = dp->hwnd;
         cc.hInstance = (HWND) hinst;
@@ -2080,6 +2096,14 @@ bool winctrl_handle_command(struct dlgparam *dp, UINT msg,
                            dp->coloursel_result.g,
                            dp->coloursel_result.b);
         cc.Flags = CC_FULLOPEN | CC_RGBINIT;
+        if (dp->async_colour &&
+            dp->async_colour(dp, c ? c->base_id : 0,
+                             dp->coloursel_result.r,
+                             dp->coloursel_result.g,
+                             dp->coloursel_result.b)) {
+            dp->coloursel_wanted = false;
+            return ret;
+        }
         if (ChooseColor(&cc)) {
             dp->coloursel_result.r =
                 (unsigned char) (cc.rgbResult & 0xFF);
@@ -2094,6 +2118,53 @@ bool winctrl_handle_command(struct dlgparam *dp, UINT msg,
     }
 
     return ret;
+}
+
+void winctrl_apply_async_picker(struct dlgparam *dp,
+                                const struct WinPickerResult *result)
+{
+    if (!dp || !result || result->picker_gen != dp->picker_gen ||
+        (!result->ok && result->kind != PICKER_COLOUR))
+        return;
+    struct winctrl *c = NULL;
+    for (int i = 0; i < dp->nctrltrees && !c; i++) {
+        if (dp->controltrees[i])
+            c = winctrl_findbyid(dp->controltrees[i], result->ctrl_id);
+    }
+    if (!c || !c->ctrl)
+        return;
+    dlgcontrol *ctrl = c->ctrl;
+    if (result->kind == PICKER_FILE && ctrl->type != CTRL_FILESELECT)
+        return;
+    if (result->kind == PICKER_FONT && ctrl->type != CTRL_FONTSELECT)
+        return;
+    if (result->kind == PICKER_COLOUR && ctrl->type != CTRL_BUTTON)
+        return;
+    if (result->kind == PICKER_FILE && result->path) {
+        Filename *fn = filename_from_wstr(result->path);
+        if (!ctrl->fileselect.just_button) {
+            SetDlgItemTextW(dp->hwnd, c->base_id + 1, result->path);
+            ctrl->handler(ctrl, dp, dp->data, EVENT_VALCHANGE);
+        } else {
+            c->data = fn;
+            ctrl->handler(ctrl, dp, dp->data, EVENT_ACTION);
+            c->data = NULL;
+        }
+        filename_free(fn);
+    } else if (result->kind == PICKER_FONT && result->font_name) {
+        FontSpec *fs = fontspec_new(result->font_name, result->font_bold,
+                                    result->font_height, result->font_charset);
+        dlg_fontsel_set(ctrl, dp, fs);
+        fontspec_free(fs);
+        ctrl->handler(ctrl, dp, dp->data, EVENT_VALCHANGE);
+    } else if (result->kind == PICKER_COLOUR) {
+        dp->coloursel_index = result->colour_index;
+        dp->coloursel_result.r = result->r;
+        dp->coloursel_result.g = result->g;
+        dp->coloursel_result.b = result->b;
+        dp->coloursel_result.ok = result->ok;
+        ctrl->handler(ctrl, dp, dp->data, EVENT_CALLBACK);
+    }
 }
 
 /*
@@ -2519,8 +2590,17 @@ void dlg_beep(dlgparam *dp)
 
 void dlg_error_msg(dlgparam *dp, const char *msg)
 {
+    const char *title = dp->errtitle ? dp->errtitle : NULL;
+    if (win_modeless_dialog_notice_dispatch) {
+        win_modeless_dialog_notice_dispatch(dp->hwnd, title ? title : "PuTTY Error", msg);
+        return;
+    }
+    if (win_modeless_notice_dispatch) {
+        win_modeless_notice_dispatch(title ? title : "PuTTY Error", msg);
+        return;
+    }
     MessageBox(dp->hwnd, msg,
-               dp->errtitle ? dp->errtitle : NULL,
+               title,
                MB_OK | MB_ICONERROR);
 }
 
@@ -2568,6 +2648,21 @@ void dlg_coloursel_start(dlgcontrol *ctrl, dlgparam *dp, int r, int g, int b)
     dp->coloursel_result.r = r;
     dp->coloursel_result.g = g;
     dp->coloursel_result.b = b;
+}
+
+void dlg_coloursel_start_target(dlgcontrol *ctrl, dlgparam *dp, int index,
+                                int r, int g, int b)
+{
+    dp->coloursel_index = index;
+    dlg_coloursel_start(ctrl, dp, r, g, b);
+}
+
+bool dlg_coloursel_results_target(dlgcontrol *ctrl, dlgparam *dp, int *index,
+                                  int *r, int *g, int *b)
+{
+    if (index)
+        *index = dp->coloursel_index;
+    return dlg_coloursel_results(ctrl, dp, r, g, b);
 }
 
 bool dlg_coloursel_results(dlgcontrol *ctrl, dlgparam *dp,
@@ -2645,6 +2740,15 @@ void dp_init(struct dlgparam *dp)
     dp->hwnd = NULL;
     dp->wintitle = dp->errtitle = NULL;
     dp->fixed_pitch_fonts = true;
+    dp->async_file = NULL;
+    dp->async_font = NULL;
+    dp->async_colour = NULL;
+    dp->async_invalidate = NULL;
+    dp->picker_gen = 1;
+    dp->picker_dialog_id = dp->picker_dialog_generation = 0;
+    dp->coloursel_index = -1;
+    dp->coloursel_wanted = false;
+    memset(&dp->coloursel_result, 0, sizeof(dp->coloursel_result));
 }
 
 void dp_add_tree(struct dlgparam *dp, struct winctrls *wc)
@@ -2655,6 +2759,7 @@ void dp_add_tree(struct dlgparam *dp, struct winctrls *wc)
 
 void dp_cleanup(struct dlgparam *dp)
 {
+    if (dp->async_invalidate) dp->async_invalidate(dp);
     sfree(dp->wintitle);
     sfree(dp->errtitle);
 }

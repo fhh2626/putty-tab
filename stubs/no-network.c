@@ -144,6 +144,22 @@ Socket *platform_start_subprocess(
         plug, "no actual networking in this application");
 }
 
+Socket *platform_start_subprocess_with_cwd(
+    const char *cmd, Plug *plug, const char *pfx, SubprocessWaiter **waiter,
+    const char *cwd_utf8)
+{
+    (void)cwd_utf8;
+    return platform_start_subprocess(cmd, plug, pfx, waiter);
+}
+
+Socket *platform_start_subprocess_with_ctx(
+    const char *cmd, Plug *plug, const char *pfx, SubprocessWaiter **waiter,
+    const void *launch_ctx)
+{
+    (void)launch_ctx;
+    return platform_start_subprocess(cmd, plug, pfx, waiter);
+}
+
 #ifdef PUTTY_WINDOWS_PLATFORM_H
 void plug_closing_system_error(Plug *plug, DWORD error) {}
 void plug_closing_winsock_error(Plug *plug, DWORD error) {}

@@ -382,3 +382,44 @@ void win_setup_config_box(struct controlbox *b, HWND *hwndp, bool has_help,
                      conf_filesel_handler, I(CONF_xauthfile));
     }
 }
+
+void win_adjust_tabbed_config_box(struct controlbox *b)
+{
+    struct controlset *s = ctrl_getset(b, "Session", "otheropts", NULL);
+    if (s) {
+        for (size_t i = 0; i < s->ncontrols; i++) {
+            dlgcontrol *c = s->ctrls[i];
+            if (c->type == CTRL_RADIO &&
+                c->handler == conf_radiobutton_handler &&
+                c->context.i == CONF_close_on_exit) {
+                ctrl_free(c);
+                memmove(s->ctrls + i, s->ctrls + i + 1,
+                        (s->ncontrols - i - 1) * sizeof(*s->ctrls));
+                s->ncontrols--;
+                break;
+            }
+        }
+        ctrl_text(s, "Tabbed PuTTY closes a tab on a normal session end "
+                  "and keeps it after an error. Saved close-on-exit "
+                  "values are left unchanged but are not used here.",
+                  HELPCTX(session_coe));
+    }
+    s = ctrl_getset(b, "Window/Behaviour", "main", NULL);
+    if (!s)
+        return;
+    for (size_t i = 0; i < s->ncontrols; i++) {
+        dlgcontrol *c = s->ctrls[i];
+        if (c->type == CTRL_CHECKBOX &&
+            c->handler == conf_checkbox_handler &&
+            c->context.i == CONF_warn_on_close) {
+            ctrl_free(c);
+            memmove(s->ctrls + i, s->ctrls + i + 1,
+                    (s->ncontrols - i - 1) * sizeof(*s->ctrls));
+            s->ncontrols--;
+            ctrl_text(s, "Closing a live tab always asks. Exiting the "
+                      "application asks once for every live session.",
+                      HELPCTX(behaviour_closewarn));
+            break;
+        }
+    }
+}

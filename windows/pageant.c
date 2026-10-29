@@ -1886,19 +1886,23 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmdline, int show)
      * Main message loop.
      */
     while (true) {
-        int n;
-
         HandleWaitList *hwl = get_handle_wait_list();
 
         DWORD timeout = toplevel_callback_pending() ? 0 : INFINITE;
-        n = MsgWaitForMultipleObjects(hwl->nhandles, hwl->handles, false,
-                                      timeout, QS_ALLINPUT);
-
-        if ((unsigned)(n - WAIT_OBJECT_0) < (unsigned)hwl->nhandles)
-            handle_wait_activate(hwl, n - WAIT_OBJECT_0);
+        static DWORD pageant_cursor = 0;
+        HandleWaitSelectResult sel = handle_wait_select(
+            hwl, hwl->nhandles, timeout, true, &pageant_cursor);
+        if (sel.kind == HWSEL_HANDLE)
+            handle_wait_activate(hwl, (int)sel.index);
         handle_wait_list_free(hwl);
 
-        while (sw_PeekMessage(&msg, NULL, 0, 0, PM_REMOVE)) {
+        if (sel.kind == HWSEL_FAILED) {
+            modalfatalbox("HANDLE wait failed: %s", win_strerror(sel.error));
+            msg.wParam = 1;
+            goto finished;
+        }
+        for (int batch = 0; batch < 64 &&
+             sw_PeekMessage(&msg, NULL, 0, 0, PM_REMOVE); batch++) {
             if (msg.message == WM_QUIT)
                 goto finished;         /* two-level break */
 

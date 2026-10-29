@@ -223,7 +223,11 @@ static void local_proxy_opener_coroutine(void *vctx)
 
     local_proxy_opener_cleanup_interactor(lp);
 
-    char *error_msg = platform_setup_local_proxy(lp->socket, cmd);
+    const void *launch_ctx = lp_launch_context(lp->clientlp);
+    char *error_msg = launch_ctx
+        ? platform_setup_local_proxy_with_ctx(lp->socket, cmd, launch_ctx)
+        : platform_setup_local_proxy_with_cwd(
+              lp->socket, cmd, lp_launch_cwd_utf8(lp->clientlp));
     burnstr(cmd);
 
     if (error_msg) {

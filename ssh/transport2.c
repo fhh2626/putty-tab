@@ -165,6 +165,8 @@ static void ssh2_transport_free(PacketProtocolLayer *ppl)
     struct ssh2_transport_state *s =
         container_of(ppl, struct ssh2_transport_state, ppl);
 
+    seat_cancel_prompts_for_context(ppl_get_iseat(&s->ppl).seat, s);
+
     /*
      * As our last act before being freed, move any outgoing packets
      * off our higher layer's output queue on to our own output queue.

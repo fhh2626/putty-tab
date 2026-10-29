@@ -13,6 +13,7 @@
 #include "ssh.h"
 #include "putty-rc.h"
 #include "win-gui-seat.h"
+#include "putty-launch.h"
 #include "storage.h"
 #include "dialog.h"
 #include "licence.h"
@@ -57,7 +58,19 @@ typedef struct PortableDialogStuff {
      * setup.
      */
     bool initialised;
+
+    int finish_mode; /* 0 = modal ShinyDialogBox, 1 = modeless */
+    bool finish_queued;
+    bool finished_done;
+    bool owns_conf;
+    bool demo_sessions;
+    HWND hwnd;
+    ShinyModeless *shiny;
+    void (*done)(void *ctx, bool accepted, Conf *conf);
+    void *done_ctx;
 } PortableDialogStuff;
+
+static void pds_request_finish(PortableDialogStuff *pds, HWND hwnd, int result);
 
 /*
  * Initialise a PortableDialogStuff, before launching the dialog box.
@@ -87,6 +100,7 @@ static PortableDialogStuff *pds_new(size_t nctrltrees)
 
 static void pds_free(PortableDialogStuff *pds)
 {
+    if (pds->dp->async_invalidate) pds->dp->async_invalidate(pds->dp);
     ctrl_free_box(pds->ctrlbox);
 
     dp_cleanup(pds->dp);
@@ -109,7 +123,7 @@ static INT_PTR pds_default_dlgproc(PortableDialogStuff *pds, HWND hwnd,
          */
         ReleaseCapture();
         if (pds->dp->ended)
-            ShinyEndDialog(hwnd, pds->dp->endresult ? 1 : 0);
+            pds_request_finish(pds, hwnd, pds->dp->endresult ? 1 : 0);
         break;
       case WM_COMMAND:
       case WM_DRAWITEM:
@@ -121,7 +135,7 @@ static INT_PTR pds_default_dlgproc(PortableDialogStuff *pds, HWND hwnd,
         if (pds->initialised) {
             ret = winctrl_handle_command(pds->dp, msg, wParam, lParam);
             if (pds->dp->ended && GetCapture() != hwnd)
-                ShinyEndDialog(hwnd, pds->dp->endresult ? 1 : 0);
+                pds_request_finish(pds, hwnd, pds->dp->endresult ? 1 : 0);
         } else
             ret = 0;
         return ret;
@@ -133,7 +147,7 @@ static INT_PTR pds_default_dlgproc(PortableDialogStuff *pds, HWND hwnd,
         break;
       case WM_CLOSE:
         quit_help(hwnd);
-        ShinyEndDialog(hwnd, 0);
+        pds_request_finish(pds, hwnd, 0);
         return 0;
 
         /* Grrr Explorer will maximize Dialogs! */
@@ -215,10 +229,6 @@ static void pds_initdialog_finish(PortableDialogStuff *pds)
 #define LOGEVENT_INITIAL_MAX 128
 #define LOGEVENT_CIRCULAR_MAX 128
 
-static char *events_initial[LOGEVENT_INITIAL_MAX];
-static char *events_circular[LOGEVENT_CIRCULAR_MAX];
-static int ninitial = 0, ncircular = 0, circular_first = 0;
-
 #define PRINTER_DISABLED_STRING "None (printing disabled)"
 
 void force_normal(HWND hwnd)
@@ -239,17 +249,47 @@ void force_normal(HWND hwnd)
     recurse = false;
 }
 
-static char *getevent(int i)
+static char *seat_event(WinGuiSeat *wgs, int i)
 {
-    if (i < ninitial)
-        return events_initial[i];
-    if ((i -= ninitial) < ncircular)
-        return events_circular[(circular_first + i) % LOGEVENT_CIRCULAR_MAX];
+    if (!wgs)
+        return NULL;
+    if (i < wgs->events_ninitial)
+        return wgs->events_initial[i];
+    i -= wgs->events_ninitial;
+    if (i < wgs->events_ncircular)
+        return wgs->events_circular[
+            (wgs->events_circular_first + i) % LOGEVENT_CIRCULAR_MAX];
     return NULL;
 }
 
-static HWND logbox;
-HWND event_log_window(void) { return logbox; }
+HWND event_log_window(void)
+{
+    for (struct WinGuiSeatListNode *node = wgslisthead.next;
+         node != &wgslisthead; node = node->next) {
+        WinGuiSeat *wgs = container_of(node, WinGuiSeat, wgslistnode);
+        if (wgs->eventlog_hwnd)
+            return wgs->eventlog_hwnd;
+    }
+    return NULL;
+}
+
+void win_eventlog_free(WinGuiSeat *wgs)
+{
+    if (!wgs)
+        return;
+    if (wgs->eventlog_hwnd) {
+        HWND hwnd = wgs->eventlog_hwnd;
+        wgs->eventlog_hwnd = NULL;
+        DestroyWindow(hwnd);
+    }
+    for (int i = 0; i < wgs->events_ninitial; i++)
+        sfree(wgs->events_initial[i]);
+    for (int i = 0; i < LOGEVENT_CIRCULAR_MAX; i++)
+        sfree(wgs->events_circular[i]);
+    wgs->events_ninitial = wgs->events_ncircular = wgs->events_circular_first = 0;
+    memset(wgs->events_initial, 0, sizeof(wgs->events_initial));
+    memset(wgs->events_circular, 0, sizeof(wgs->events_circular));
+}
 
 static void update_logbox_horizontal_extent(HWND logbox)
 {
@@ -299,6 +339,10 @@ static INT_PTR CALLBACK LogProc(HWND hwnd, UINT msg,
 
     switch (msg) {
       case WM_INITDIALOG: {
+        WinGuiSeat *wgs = (WinGuiSeat *)lParam;
+        SetWindowLongPtr(hwnd, GWLP_USERDATA, (LONG_PTR)wgs);
+        if (wgs)
+            wgs->eventlog_hwnd = hwnd;
         char *str = dupprintf("%s Event Log", appname);
         SetWindowText(hwnd, str);
         sfree(str);
@@ -307,12 +351,16 @@ static INT_PTR CALLBACK LogProc(HWND hwnd, UINT msg,
         SendDlgItemMessage(hwnd, IDN_LIST, LB_SETTABSTOPS, 2,
                            (LPARAM) tabs);
 
-        for (i = 0; i < ninitial; i++)
-            SendDlgItemMessage(hwnd, IDN_LIST, LB_ADDSTRING,
-                               0, (LPARAM) events_initial[i]);
-        for (i = 0; i < ncircular; i++)
-            SendDlgItemMessage(hwnd, IDN_LIST, LB_ADDSTRING,
-                               0, (LPARAM) events_circular[(circular_first + i) % LOGEVENT_CIRCULAR_MAX]);
+        if (wgs) {
+            for (i = 0; i < wgs->events_ninitial; i++)
+                SendDlgItemMessage(hwnd, IDN_LIST, LB_ADDSTRING,
+                                   0, (LPARAM) wgs->events_initial[i]);
+            for (i = 0; i < wgs->events_ncircular; i++)
+                SendDlgItemMessage(hwnd, IDN_LIST, LB_ADDSTRING, 0,
+                                   (LPARAM) wgs->events_circular[
+                                       (wgs->events_circular_first + i) %
+                                       LOGEVENT_CIRCULAR_MAX]);
+        }
         update_logbox_horizontal_extent(hwnd);
 
         return 1;
@@ -320,11 +368,15 @@ static INT_PTR CALLBACK LogProc(HWND hwnd, UINT msg,
       case WM_COMMAND:
         switch (LOWORD(wParam)) {
           case IDOK:
-          case IDCANCEL:
-            logbox = NULL;
+          case IDCANCEL: {
+            WinGuiSeat *wgs =
+                (WinGuiSeat *)GetWindowLongPtr(hwnd, GWLP_USERDATA);
+            if (wgs && wgs->eventlog_hwnd == hwnd)
+                wgs->eventlog_hwnd = NULL;
             SetActiveWindow(GetParent(hwnd));
             DestroyWindow(hwnd);
             return 0;
+          }
           case IDN_COPY:
             if (HIWORD(wParam) == BN_CLICKED ||
                 HIWORD(wParam) == BN_DOUBLECLICKED) {
@@ -350,9 +402,13 @@ static INT_PTR CALLBACK LogProc(HWND hwnd, UINT msg,
                         break;
                     }
 
+                    WinGuiSeat *wgs =
+                        (WinGuiSeat *)GetWindowLongPtr(hwnd, GWLP_USERDATA);
                     strbuf *sb = strbuf_new();
                     for (int i = 0; i < count; i++) {
-                        char *q = getevent(selitems[i]);
+                        char *q = seat_event(wgs, selitems[i]);
+                        if (!q)
+                            continue;
                         put_datapl(sb, ptrlen_from_asciz(q));
                         put_data(sb, sel_nl, sizeof(sel_nl));
                     }
@@ -360,7 +416,8 @@ static INT_PTR CALLBACK LogProc(HWND hwnd, UINT msg,
                     strbuf_free(sb);
                     sfree(selitems);
 
-                    for (i = 0; i < (ninitial + ncircular); i++)
+                    int total = wgs ? wgs->events_ninitial + wgs->events_ncircular : 0;
+                    for (i = 0; i < total; i++)
                         SendDlgItemMessage(hwnd, IDN_LIST, LB_SETSEL,
                                            false, i);
                 }
@@ -368,11 +425,15 @@ static INT_PTR CALLBACK LogProc(HWND hwnd, UINT msg,
             return 0;
         }
         return 0;
-      case WM_CLOSE:
-        logbox = NULL;
+      case WM_CLOSE: {
+        WinGuiSeat *wgs =
+            (WinGuiSeat *)GetWindowLongPtr(hwnd, GWLP_USERDATA);
+        if (wgs && wgs->eventlog_hwnd == hwnd)
+            wgs->eventlog_hwnd = NULL;
         SetActiveWindow(GetParent(hwnd));
         DestroyWindow(hwnd);
         return 0;
+      }
     }
     return 0;
 }
@@ -657,7 +718,7 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
                            MB_OK | MB_ICONERROR);
                 sfree(err);
             }
-            ShinyEndDialog(hwnd, 0);
+            pds_request_finish(pds, hwnd, 0);
         }
         return 0;
 
@@ -689,6 +750,9 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
             TreeView_GetItem(((LPNMHDR) lParam)->hwndFrom, &item);
             {
                 /* Destroy all controls in the currently visible panel. */
+                if (pds->dp->async_invalidate)
+                    pds->dp->async_invalidate(pds->dp);
+                pds->dp->picker_gen++;
                 int k;
                 HWND item;
                 struct winctrl *c;
@@ -723,8 +787,202 @@ static INT_PTR GenericMainDlgProc(HWND hwnd, UINT msg, WPARAM wParam,
     }
 }
 
+#define WIN_INFO_CONTEXT_PROP "PuTTYTab.WinInfoContext"
+
+#ifdef PUTTY_INSTANCE_TEST
+static bool info_fail_next_registration;
+static unsigned info_contexts, info_windows;
+unsigned win_info_test_windows(void) { return info_windows; }
+void win_info_test_fail_next_registration(void) { info_fail_next_registration = true; }
+unsigned win_info_test_contexts(void) { return info_contexts; }
+#endif
+
+static void info_context_free(void *ctx)
+{
+#ifdef PUTTY_INSTANCE_TEST
+    info_contexts--;
+#endif
+    sfree(ctx);
+}
+
+typedef struct WinInfoContext {
+    WinInfoViewKind view;
+    uint64_t serial;
+    uint64_t view_gen;
+    WinInfoActionFn action_fn;
+    void *action_ctx;
+    bool answered;
+    bool owned_by_window;
+} WinInfoContext;
+
+static INT_PTR CALLBACK ModelessInfoProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    WinInfoContext *ctx = (WinInfoContext *)GetWindowLongPtr(hwnd, GWLP_USERDATA);
+    switch (msg) {
+      case WM_INITDIALOG: {
+        ctx = (WinInfoContext *)lParam;
+#ifdef PUTTY_INSTANCE_TEST
+        info_windows++;
+#endif
+        SetWindowLongPtr(hwnd, GWLP_USERDATA, (LONG_PTR)ctx);
+        bool registered = false;
+#ifdef PUTTY_INSTANCE_TEST
+        if (info_fail_next_registration)
+            info_fail_next_registration = false;
+        else
+#endif
+            registered = ctx && SetPropA(hwnd, WIN_INFO_CONTEXT_PROP, (HANDLE)ctx);
+        if (!registered) {
+            /* Creation still owns ctx; NCDESTROY only clears the userdata. */
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        if (ctx && ctx->view == WIN_INFO_VIEW_ABOUT) {
+            char *str = dupprintf("About %s", appname);
+            SetWindowText(hwnd, str);
+            sfree(str);
+            char *buildinfo_text = buildinfo("\r\n");
+            char *text = dupprintf(
+                "%s\r\n\r\n%s\r\n\r\n%s\r\n\r\n%s",
+                appname, ver, buildinfo_text,
+                "\251 " SHORT_COPYRIGHT_DETAILS ". All rights reserved.");
+            sfree(buildinfo_text);
+            SetDlgItemText(hwnd, IDA_TEXT, text);
+            MakeDlgItemBorderless(hwnd, IDA_TEXT);
+            sfree(text);
+        } else if (ctx && ctx->view == WIN_INFO_VIEW_LICENCE) {
+            char *str = dupprintf("%s Licence", appname);
+            SetWindowText(hwnd, str);
+            sfree(str);
+            SetDlgItemText(hwnd, IDA_TEXT, LICENCE_TEXT("\r\n\r\n"));
+        }
+        return 1;
+      }
+      case WM_COMMAND:
+        if (!ctx)
+            return 0;
+        switch (LOWORD(wParam)) {
+          case IDOK:
+          case IDCANCEL:
+            if (!ctx->answered) {
+                ctx->answered = true;
+                EnableWindow(hwnd, FALSE);
+                if (ctx->action_fn)
+                    ctx->action_fn(ctx->action_ctx, ctx->serial, ctx->view_gen,
+                                   ctx->view == WIN_INFO_VIEW_LICENCE ?
+                                   WIN_INFO_ACT_SWITCH_ABOUT : WIN_INFO_ACT_CLOSE);
+            }
+            return 0;
+          case IDA_LICENCE:
+            if (ctx->view == WIN_INFO_VIEW_ABOUT && !ctx->answered) {
+                ctx->answered = true;
+                EnableWindow(hwnd, FALSE);
+                if (ctx->action_fn)
+                    ctx->action_fn(ctx->action_ctx, ctx->serial, ctx->view_gen,
+                                   WIN_INFO_ACT_SWITCH_LICENCE);
+            }
+            return 0;
+          case IDA_WEB:
+            if (!ctx->answered && ctx->action_fn)
+                ctx->action_fn(ctx->action_ctx, ctx->serial, ctx->view_gen,
+                               WIN_INFO_ACT_VISIT_WEB);
+            return 0;
+        }
+        return 0;
+      case WM_CLOSE:
+        if (ctx && !ctx->answered) {
+            ctx->answered = true;
+            EnableWindow(hwnd, FALSE);
+            if (ctx->action_fn)
+                ctx->action_fn(ctx->action_ctx, ctx->serial, ctx->view_gen,
+                               ctx->view == WIN_INFO_VIEW_LICENCE ?
+                               WIN_INFO_ACT_SWITCH_ABOUT : WIN_INFO_ACT_CLOSE);
+        }
+        return 0;
+      case WM_NCDESTROY:
+#ifdef PUTTY_INSTANCE_TEST
+        info_windows--;
+#endif
+        RemovePropA(hwnd, WIN_INFO_CONTEXT_PROP);
+        if (ctx) {
+            SetWindowLongPtr(hwnd, GWLP_USERDATA, 0);
+            if (ctx->owned_by_window)
+                info_context_free(ctx);
+        }
+        return 0;
+    }
+    return 0;
+}
+
+HWND win_info_dialog_open(HWND owner, WinInfoViewKind view,
+                          uint64_t serial, uint64_t view_gen,
+                          WinInfoActionFn action_fn, void *action_ctx)
+{
+    WinInfoContext *ctx = snew(WinInfoContext);
+#ifdef PUTTY_INSTANCE_TEST
+    info_contexts++;
+#endif
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->view = view;
+    ctx->serial = serial;
+    ctx->view_gen = view_gen;
+    ctx->action_fn = action_fn;
+    ctx->action_ctx = action_ctx;
+    ctx->owned_by_window = false;
+    int resid = (view == WIN_INFO_VIEW_LICENCE) ? IDD_LICENCEBOX : IDD_ABOUTBOX;
+    HWND hwnd = CreateDialogParam(hinst, MAKEINTRESOURCE(resid), owner,
+                                  ModelessInfoProc, (LPARAM)ctx);
+    if (!hwnd || !IsWindow(hwnd) ||
+        GetPropA(hwnd, WIN_INFO_CONTEXT_PROP) != (HANDLE)ctx) {
+        if (hwnd && IsWindow(hwnd))
+            DestroyWindow(hwnd);
+        info_context_free(ctx);
+        return NULL;
+    }
+    ctx->owned_by_window = true;
+    ShowWindow(hwnd, SW_SHOWNORMAL);
+    return hwnd;
+}
+
+void win_info_dialog_close(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd))
+        return;
+    WinInfoContext *ctx = (WinInfoContext *)GetPropA(hwnd, WIN_INFO_CONTEXT_PROP);
+    if (ctx) {
+        ctx->action_fn = NULL;
+        ctx->action_ctx = NULL;
+        ctx->answered = true;
+    }
+    DestroyWindow(hwnd);
+}
+
+bool win_info_dialog_filter(HWND hwnd, MSG *msg)
+{
+    if (hwnd && (msg->hwnd == hwnd || IsChild(hwnd, msg->hwnd)))
+        return IsDialogMessage(hwnd, msg) != FALSE;
+    return false;
+}
+
+bool win_info_dialog_get_identity(HWND hwnd, WinInfoViewKind *view, uint64_t *serial, uint64_t *view_gen)
+{
+    if (!hwnd || !IsWindow(hwnd))
+        return false;
+    WinInfoContext *ctx = (WinInfoContext *)GetPropA(hwnd, WIN_INFO_CONTEXT_PROP);
+    if (!ctx)
+        return false;
+    if (view) *view = ctx->view;
+    if (serial) *serial = ctx->serial;
+    if (view_gen) *view_gen = ctx->view_gen;
+    return true;
+}
+
 void modal_about_box(HWND hwnd)
 {
+    if (win_modeless_about_dispatch) {
+        win_modeless_about_dispatch(hwnd);
+        return;
+    }
     EnableWindow(hwnd, 0);
     DialogBox(hinst, MAKEINTRESOURCE(IDD_ABOUTBOX), hwnd, AboutProc);
     EnableWindow(hwnd, 1);
@@ -750,6 +1008,90 @@ void defuse_showwindow(void)
         ShowWindow(hwnd, SW_HIDE);
         SetActiveWindow(hwnd);
         DestroyWindow(hwnd);
+    }
+}
+
+static PortableDialogStuff *modeless_pds = NULL;
+void (*win_dlgparam_arm_pickers)(struct dlgparam *dp) = NULL;
+static PortableDialogStuff *reconfig_pds = NULL;
+static PortableDialogStuff *ca_pds = NULL;
+void (*win_ca_config_dispatch)(void) = NULL;
+void (*win_modeless_finish_dispatch)(HWND hwnd, void (*fn)(void *), void *ctx) = NULL;
+bool (*win_modeless_prepare_finish)(HWND hwnd, Conf *candidate) = NULL;
+void (*win_modeless_before_destroy)(HWND hwnd) = NULL;
+
+static void pds_modeless_finish(void *v)
+{
+    PortableDialogStuff *pds = (PortableDialogStuff *)v;
+    if (!pds || pds->finished_done)
+        return;
+    bool accepted = pds->dp->endresult != 0;
+    if (accepted && pds->owns_conf && win_modeless_prepare_finish &&
+        !win_modeless_prepare_finish(pds->hwnd, pds->dp->data)) {
+        pds->finish_queued = false;
+        pds->dp->ended = false;
+        if (!win_modeless_finish_dispatch)
+            EnableWindow(pds->hwnd, TRUE);
+        return;
+    }
+    if (win_modeless_before_destroy)
+        win_modeless_before_destroy(pds->hwnd);
+    if (modeless_pds == pds)
+        modeless_pds = NULL;
+    if (reconfig_pds == pds)
+        reconfig_pds = NULL;
+    if (ca_pds == pds)
+        ca_pds = NULL;
+    pds->finished_done = true;
+    if (pds->dp->async_invalidate) pds->dp->async_invalidate(pds->dp);
+    Conf *out = NULL;
+    if (accepted && pds->owns_conf && pds->dp->data)
+        out = conf_copy((Conf *)pds->dp->data);
+    void (*done)(void *, bool, Conf *) = pds->done;
+    void *ctx = pds->done_ctx;
+    if (pds->owns_conf && pds->dp->data)
+        conf_free((Conf *)pds->dp->data);
+    pds->dp->data = NULL;
+    ShinyModeless *shiny = pds->shiny;
+    pds->shiny = NULL;
+    if (shiny)
+        ShinyDestroyModeless(shiny);
+    pds_free(pds);
+    if (done)
+        done(ctx, accepted, out);
+}
+
+void win_modeless_shutdown(void)
+{
+    /* Final root shutdown owns any queued finish contexts. The app drops its
+     * queued continuations after this, so none can observe the freed PDS. */
+    while (modeless_pds || reconfig_pds || ca_pds) {
+        PortableDialogStuff *pds = modeless_pds ? modeless_pds :
+            reconfig_pds ? reconfig_pds : ca_pds;
+        pds->dp->endresult = 0;
+        pds_modeless_finish(pds);
+    }
+}
+
+static void pds_request_finish(PortableDialogStuff *pds, HWND hwnd, int result)
+{
+    if (!pds)
+        return;
+    if (pds->finish_mode == 0) {
+        ShinyEndDialog(hwnd, result);
+        return;
+    }
+    if (pds->finish_queued)
+        return;
+    pds->finish_queued = true;
+    if (pds->dp->async_invalidate) pds->dp->async_invalidate(pds->dp);
+    pds->dp->ended = true;
+    pds->dp->endresult = result;
+    if (win_modeless_finish_dispatch) {
+        win_modeless_finish_dispatch(hwnd, pds_modeless_finish, pds);
+    } else {
+        EnableWindow(hwnd, FALSE);
+        queue_toplevel_callback(pds_modeless_finish, pds);
     }
 }
 
@@ -789,6 +1131,11 @@ bool do_reconfig(HWND hwnd, Conf *conf, int protcfginfo)
     setup_config_box(pds->ctrlbox, true, protocol, protcfginfo);
     win_setup_config_box(pds->ctrlbox, &pds->dp->hwnd, has_help(),
                          true, protocol);
+    {
+        WinGuiSeat *seat = (WinGuiSeat *)GetWindowLongPtr(hwnd, GWLP_USERDATA);
+        if (seat && seat->tabbed)
+            win_adjust_tabbed_config_box(pds->ctrlbox);
+    }
 
     pds->dp->wintitle = dupprintf("%s Reconfiguration", appname);
     pds->dp->data = conf;
@@ -810,8 +1157,116 @@ bool do_reconfig(HWND hwnd, Conf *conf, int protcfginfo)
     return ret;
 }
 
+HWND win_new_config_open(HWND owner, Conf *initial, bool tabbed,
+                         bool demo_sessions, WinConfigDoneFn done,
+                         void *done_ctx)
+{
+    if (modeless_pds && modeless_pds->hwnd && IsWindow(modeless_pds->hwnd)) {
+        ShowWindow(modeless_pds->hwnd, SW_SHOWNORMAL);
+        SetForegroundWindow(modeless_pds->hwnd);
+        return modeless_pds->hwnd;
+    }
+    PortableDialogStuff *pds = pds_new(2);
+    modeless_pds = pds;
+    pds->finish_mode = 1;
+    pds->owns_conf = true;
+    pds->demo_sessions = demo_sessions;
+    pds->done = done;
+    pds->done_ctx = done_ctx;
+    pds->dp->wintitle = dupstr("PuTTY Configuration");
+    pds->dp->data = conf_copy(initial);
+    dlg_auto_set_fixed_pitch_flag(pds->dp);
+    pds->dp->shortcuts['g'] = true;
+    setup_config_box(pds->ctrlbox, false, 0, 0);
+    if (tabbed)
+        win_adjust_tabbed_config_box(pds->ctrlbox);
+    win_setup_config_box(pds->ctrlbox, &pds->dp->hwnd, has_help(), false, 0);
+    config_box_set_demo_sessions(demo_sessions);
+    pds->shiny = ShinyCreateModeless(hinst, MAKEINTRESOURCE(IDD_MAINBOX),
+                                     "PuTTYConfigBox", owner,
+                                     GenericMainDlgProc, pds);
+    config_box_set_demo_sessions(false);
+    if (!pds->shiny) {
+        conf_free((Conf *)pds->dp->data);
+        pds->dp->data = NULL;
+        pds_free(pds);
+        modeless_pds = NULL;
+        return NULL;
+    }
+    pds->hwnd = ShinyModelessHwnd(pds->shiny);
+    pds->dp->hwnd = pds->hwnd;
+    if (win_dlgparam_arm_pickers)
+        win_dlgparam_arm_pickers(pds->dp);
+    return pds->hwnd;
+}
+
+void win_new_config_enable(HWND hwnd, bool enable)
+{
+    if (hwnd && IsWindow(hwnd))
+        EnableWindow(hwnd, enable ? TRUE : FALSE);
+}
+
+bool win_new_config_filter(HWND hwnd, MSG *msg)
+{
+    if (!modeless_pds || !modeless_pds->shiny)
+        return false;
+    if (hwnd && modeless_pds->hwnd != hwnd)
+        return false;
+    return ShinyModelessFilter(modeless_pds->shiny, msg);
+}
+
+HWND win_reconfig_open(HWND owner, Conf *initial, int protcfginfo,
+                       WinConfigDoneFn done, void *done_ctx)
+{
+    (void)owner;
+    if (reconfig_pds && reconfig_pds->hwnd && IsWindow(reconfig_pds->hwnd)) {
+        ShowWindow(reconfig_pds->hwnd, SW_SHOWNORMAL);
+        SetForegroundWindow(reconfig_pds->hwnd);
+        return reconfig_pds->hwnd;
+    }
+    int protocol = initial ? conf_get_int(initial, CONF_protocol) : 0;
+    PortableDialogStuff *pds = pds_new(2);
+    reconfig_pds = pds;
+    pds->finish_mode = 1;
+    pds->owns_conf = true;
+    pds->done = done;
+    pds->done_ctx = done_ctx;
+    pds->dp->wintitle = dupprintf("%s Reconfiguration", appname);
+    pds->dp->data = conf_copy(initial);
+    dlg_auto_set_fixed_pitch_flag(pds->dp);
+    pds->dp->shortcuts['g'] = true;
+    setup_config_box(pds->ctrlbox, true, protocol, protcfginfo);
+    win_adjust_tabbed_config_box(pds->ctrlbox);
+    win_setup_config_box(pds->ctrlbox, &pds->dp->hwnd, has_help(), true, protocol);
+    pds->shiny = ShinyCreateModeless(hinst, MAKEINTRESOURCE(IDD_MAINBOX),
+                                     "PuTTYConfigBox", NULL,
+                                     GenericMainDlgProc, pds);
+    if (!pds->shiny) {
+        conf_free((Conf *)pds->dp->data);
+        pds->dp->data = NULL;
+        pds_free(pds);
+        reconfig_pds = NULL;
+        return NULL;
+    }
+    pds->hwnd = ShinyModelessHwnd(pds->shiny);
+    pds->dp->hwnd = pds->hwnd;
+    if (win_dlgparam_arm_pickers)
+        win_dlgparam_arm_pickers(pds->dp);
+    return pds->hwnd;
+}
+
+bool win_reconfig_filter(HWND hwnd, MSG *msg)
+{
+    if (!reconfig_pds || !reconfig_pds->shiny)
+        return false;
+    if (hwnd && reconfig_pds->hwnd != hwnd)
+        return false;
+    return ShinyModelessFilter(reconfig_pds->shiny, msg);
+}
+
 static void win_gui_eventlog(LogPolicy *lp, const char *string)
 {
+    WinGuiSeat *wgs = container_of(lp, WinGuiSeat, logpolicy);
     char timebuf[40];
     char **location;
     struct tm tm;
@@ -819,31 +1274,36 @@ static void win_gui_eventlog(LogPolicy *lp, const char *string)
     tm=ltime();
     strftime(timebuf, sizeof(timebuf), "%Y-%m-%d %H:%M:%S\t", &tm);
 
-    if (ninitial < LOGEVENT_INITIAL_MAX)
-        location = &events_initial[ninitial];
+    if (wgs->events_ninitial < LOGEVENT_INITIAL_MAX)
+        location = &wgs->events_initial[wgs->events_ninitial];
     else
-        location = &events_circular[(circular_first + ncircular) % LOGEVENT_CIRCULAR_MAX];
+        location = &wgs->events_circular[
+            (wgs->events_circular_first + wgs->events_ncircular) %
+            LOGEVENT_CIRCULAR_MAX];
 
     if (*location)
         sfree(*location);
     *location = dupcat(timebuf, string);
-    if (logbox) {
+    if (wgs->eventlog_hwnd) {
         int count;
-        SendDlgItemMessage(logbox, IDN_LIST, LB_ADDSTRING,
+        SendDlgItemMessage(wgs->eventlog_hwnd, IDN_LIST, LB_ADDSTRING,
                            0, (LPARAM) *location);
-        count = SendDlgItemMessage(logbox, IDN_LIST, LB_GETCOUNT, 0, 0);
-        SendDlgItemMessage(logbox, IDN_LIST, LB_SETTOPINDEX, count - 1, 0);
+        count = SendDlgItemMessage(wgs->eventlog_hwnd, IDN_LIST,
+                                   LB_GETCOUNT, 0, 0);
+        SendDlgItemMessage(wgs->eventlog_hwnd, IDN_LIST, LB_SETTOPINDEX,
+                           count - 1, 0);
 
-        update_logbox_horizontal_extent(logbox);
+        update_logbox_horizontal_extent(wgs->eventlog_hwnd);
     }
-    if (ninitial < LOGEVENT_INITIAL_MAX) {
-        ninitial++;
-    } else if (ncircular < LOGEVENT_CIRCULAR_MAX) {
-        ncircular++;
-    } else if (ncircular == LOGEVENT_CIRCULAR_MAX) {
-        circular_first = (circular_first + 1) % LOGEVENT_CIRCULAR_MAX;
-        sfree(events_circular[circular_first]);
-        events_circular[circular_first] = dupstr("..");
+    if (wgs->events_ninitial < LOGEVENT_INITIAL_MAX) {
+        wgs->events_ninitial++;
+    } else if (wgs->events_ncircular < LOGEVENT_CIRCULAR_MAX) {
+        wgs->events_ncircular++;
+    } else if (wgs->events_ncircular == LOGEVENT_CIRCULAR_MAX) {
+        wgs->events_circular_first =
+            (wgs->events_circular_first + 1) % LOGEVENT_CIRCULAR_MAX;
+        sfree(wgs->events_circular[wgs->events_circular_first]);
+        wgs->events_circular[wgs->events_circular_first] = dupstr("..");
     }
 }
 
@@ -859,16 +1319,25 @@ static void win_gui_logging_error(LogPolicy *lp, const char *event)
 
 void showeventlog(HWND hwnd)
 {
-    if (!logbox) {
-        logbox = CreateDialog(hinst, MAKEINTRESOURCE(IDD_LOGBOX),
-                              hwnd, LogProc);
-        ShowWindow(logbox, SW_SHOWNORMAL);
+    WinGuiSeat *wgs = (WinGuiSeat *)GetWindowLongPtr(hwnd, GWLP_USERDATA);
+    if (!wgs)
+        return;
+    if (!wgs->eventlog_hwnd) {
+        CreateDialogParam(hinst, MAKEINTRESOURCE(IDD_LOGBOX),
+                          hwnd, LogProc, (LPARAM)wgs);
+        if (wgs->eventlog_hwnd)
+            ShowWindow(wgs->eventlog_hwnd, SW_SHOWNORMAL);
     }
-    SetActiveWindow(logbox);
+    if (wgs->eventlog_hwnd)
+        SetActiveWindow(wgs->eventlog_hwnd);
 }
 
 void showabout(HWND hwnd)
 {
+    if (win_modeless_about_dispatch) {
+        win_modeless_about_dispatch(hwnd);
+        return;
+    }
     DialogBox(hinst, MAKEINTRESOURCE(IDD_ABOUTBOX), hwnd, AboutProc);
 }
 
@@ -1194,6 +1663,12 @@ SeatPromptResult win_seat_confirm_ssh_host_key(
     void (*callback)(void *ctx, SeatPromptResult result), void *cbctx)
 {
     WinGuiSeat *wgs = container_of(seat, WinGuiSeat, seat);
+    if (wgs->prompt_fns && wgs->prompt_fns->hostkey) {
+        wgs->prompt_fns->hostkey(
+            wgs, host, port, keytype, keystr, text,
+            helpctx, callback, cbctx);
+        return SPR_INCOMPLETE;
+    }
 
     struct hostkey_dialog_ctx ctx[1];
     ctx->text = text;
@@ -1210,6 +1685,7 @@ SeatPromptResult win_seat_confirm_ssh_host_key(
         return SPR_OK;
     }
 
+    wgs->user_cancelled = true;
     return SPR_USER_ABORT;
 }
 
@@ -1221,6 +1697,11 @@ SeatPromptResult win_seat_confirm_weak_crypto_primitive(
     Seat *seat, SeatDialogText *text,
     void (*callback)(void *ctx, SeatPromptResult result), void *ctx)
 {
+    WinGuiSeat *wgs = seat ? container_of(seat, WinGuiSeat, seat) : NULL;
+    if (wgs && wgs->prompt_fns && wgs->prompt_fns->weak) {
+        wgs->prompt_fns->weak(wgs, text, false, callback, ctx);
+        return SPR_INCOMPLETE;
+    }
     strbuf *dlg_text = strbuf_new();
     const char *dlg_title = process_seatdialogtext(dlg_text, NULL, text);
 
@@ -1231,14 +1712,20 @@ SeatPromptResult win_seat_confirm_weak_crypto_primitive(
 
     if (mbret == IDYES)
         return SPR_OK;
-    else
-        return SPR_USER_ABORT;
+    if (seat)
+        container_of(seat, WinGuiSeat, seat)->user_cancelled = true;
+    return SPR_USER_ABORT;
 }
 
 SeatPromptResult win_seat_confirm_weak_cached_hostkey(
     Seat *seat, SeatDialogText *text,
     void (*callback)(void *ctx, SeatPromptResult result), void *ctx)
 {
+    WinGuiSeat *wgs = seat ? container_of(seat, WinGuiSeat, seat) : NULL;
+    if (wgs && wgs->prompt_fns && wgs->prompt_fns->weak) {
+        wgs->prompt_fns->weak(wgs, text, true, callback, ctx);
+        return SPR_INCOMPLETE;
+    }
     strbuf *dlg_text = strbuf_new();
     const char *dlg_title = process_seatdialogtext(dlg_text, NULL, text);
 
@@ -1249,8 +1736,9 @@ SeatPromptResult win_seat_confirm_weak_cached_hostkey(
 
     if (mbret == IDYES)
         return SPR_OK;
-    else
-        return SPR_USER_ABORT;
+    if (seat)
+        container_of(seat, WinGuiSeat, seat)->user_cancelled = true;
+    return SPR_USER_ABORT;
 }
 
 /*
@@ -1261,6 +1749,11 @@ static int win_gui_askappend(LogPolicy *lp, Filename *filename,
                              void (*callback)(void *ctx, int result),
                              void *ctx)
 {
+    WinGuiSeat *wgs = container_of(lp, WinGuiSeat, logpolicy);
+    if (wgs->prompt_fns && wgs->prompt_fns->logappend) {
+        wgs->prompt_fns->logappend(wgs, filename, callback, ctx);
+        return -1;
+    }
     static const char msgtemplate[] =
         "The session log file \"%.*s\" already exists.\n"
         "You can overwrite it with a new session log,\n"
@@ -1292,11 +1785,40 @@ static int win_gui_askappend(LogPolicy *lp, Filename *filename,
         return 0;
 }
 
+static const char *win_gui_launch_cwd(LogPolicy *lp)
+{
+    WinGuiSeat *wgs = container_of(lp, WinGuiSeat, logpolicy);
+    return wgs->launch_ctx ? wgs->launch_ctx->cwd_utf8 : NULL;
+}
+
+static const void *win_gui_launch_context(LogPolicy *lp)
+{
+    WinGuiSeat *wgs = container_of(lp, WinGuiSeat, logpolicy);
+    return wgs->launch_ctx;
+}
+
+static void win_gui_cancel_append(LogPolicy *lp, void *ctx)
+{
+    WinGuiSeat *wgs = container_of(lp, WinGuiSeat, logpolicy);
+    if (wgs->prompt_fns && wgs->prompt_fns->cancel)
+        wgs->prompt_fns->cancel(wgs, ctx);
+}
+
+void win_seat_cancel_prompts(Seat *seat, void *callback_ctx)
+{
+    WinGuiSeat *wgs = container_of(seat, WinGuiSeat, seat);
+    if (wgs->prompt_fns && wgs->prompt_fns->cancel)
+        wgs->prompt_fns->cancel(wgs, callback_ctx);
+}
+
 const LogPolicyVtable win_gui_logpolicy_vt = {
     .eventlog = win_gui_eventlog,
     .askappend = win_gui_askappend,
     .logging_error = win_gui_logging_error,
     .verbose = null_lp_verbose_yes,
+    .launch_cwd_utf8 = win_gui_launch_cwd,
+    .launch_context = win_gui_launch_context,
+    .cancel_append_for_context = win_gui_cancel_append,
 };
 
 /*
@@ -1327,9 +1849,12 @@ void old_keyfile_warning(void)
     msg = dupprintf(message, appname);
     title = dupprintf(mbtitle, appname);
 
-    MessageBox(NULL, msg, title, MB_OK);
-
-    socket_reselect_all();
+    if (win_modeless_notice_dispatch) {
+        win_modeless_notice_dispatch(title, msg);
+    } else {
+        MessageBox(NULL, msg, title, MB_OK);
+        socket_reselect_all();
+    }
 
     sfree(msg);
     sfree(title);
@@ -1361,8 +1886,39 @@ static INT_PTR CAConfigProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam,
     }
 }
 
+HWND win_ca_config_open(WinConfigDoneFn done, void *ctx)
+{
+    if (ca_pds) return ca_pds->hwnd;
+    PortableDialogStuff *pds = pds_new(1);
+    ca_pds = pds;
+    pds->finish_mode = 1;
+    pds->done = done;
+    pds->done_ctx = ctx;
+    setup_ca_config_box(pds->ctrlbox);
+    pds->shiny = ShinyCreateModeless(hinst, MAKEINTRESOURCE(IDD_CA_CONFIG),
+                                    "PuTTYConfigBox", NULL, CAConfigProc, pds);
+    if (!pds->shiny) {
+        ca_pds = NULL;
+        pds_free(pds);
+        return NULL;
+    }
+    pds->hwnd = ShinyModelessHwnd(pds->shiny);
+    pds->dp->hwnd = pds->hwnd;
+    if (win_dlgparam_arm_pickers) win_dlgparam_arm_pickers(pds->dp);
+    return pds->hwnd;
+}
+
+bool win_ca_config_filter(MSG *msg)
+{
+    return ca_pds && ca_pds->shiny && ShinyModelessFilter(ca_pds->shiny, msg);
+}
+
 void show_ca_config_box(dlgparam *dp)
 {
+    if (win_ca_config_dispatch) {
+        win_ca_config_dispatch();
+        return;
+    }
     PortableDialogStuff *pds = pds_new(1);
 
     setup_ca_config_box(pds->ctrlbox);

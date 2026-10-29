@@ -69,3 +69,8 @@ int message_box(HWND owner, LPCTSTR text, LPCTSTR caption, DWORD style,
 
     return toret;
 }
+
+void (*win_modeless_notice_dispatch)(const char *title, const char *message) = NULL;
+void (*win_modeless_dialog_notice_dispatch)(HWND owner, const char *title, const char *message) = NULL;
+void (*win_modeless_about_dispatch)(HWND owner) = NULL;
+

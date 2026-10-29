@@ -784,13 +784,31 @@ struct sessionsaver_data {
     dlgcontrol *okbutton, *cancelbutton;
     struct sesslist sesslist;
     bool midsession;
+    bool demo_sessions;
     char *savedsession;     /* the current contents of ssd->editbox */
 };
+
+static bool config_demo_sessions = false;
+extern bool sesslist_demo_mode;
+
+void config_box_set_demo_sessions(bool on)
+{
+    config_demo_sessions = on;
+}
+
+static void sessionsaver_reload(struct sessionsaver_data *ssd, bool load)
+{
+    bool saved = sesslist_demo_mode;
+    if (ssd->demo_sessions)
+        sesslist_demo_mode = true;
+    get_sesslist(&ssd->sesslist, load);
+    sesslist_demo_mode = saved;
+}
 
 static void sessionsaver_data_free(void *ssdv)
 {
     struct sessionsaver_data *ssd = (struct sessionsaver_data *)ssdv;
-    get_sesslist(&ssd->sesslist, false);
+    sessionsaver_reload(ssd, false);
     sfree(ssd->savedsession);
     sfree(ssd);
 }
@@ -898,8 +916,8 @@ static void sessionsaver_handler(dlgcontrol *ctrl, dlgparam *dlg,
                     sfree(errmsg);
                 }
             }
-            get_sesslist(&ssd->sesslist, false);
-            get_sesslist(&ssd->sesslist, true);
+            sessionsaver_reload(ssd, false);
+            sessionsaver_reload(ssd, true);
             dlg_refresh(ssd->editbox, dlg);
             dlg_refresh(ssd->listbox, dlg);
         } else if (!ssd->midsession &&
@@ -909,8 +927,8 @@ static void sessionsaver_handler(dlgcontrol *ctrl, dlgparam *dlg,
                 dlg_beep(dlg);
             } else {
                 del_settings(ssd->sesslist.sessions[i]);
-                get_sesslist(&ssd->sesslist, false);
-                get_sesslist(&ssd->sesslist, true);
+                sessionsaver_reload(ssd, false);
+                sessionsaver_reload(ssd, true);
                 dlg_refresh(ssd->listbox, dlg);
             }
         } else if (ctrl == ssd->okbutton) {
@@ -1081,25 +1099,29 @@ static void colour_handler(dlgcontrol *ctrl, dlgparam *dlg,
              * EVENT_CALLBACK when it's finished and allow us to
              * pick up the results.
              */
-            dlg_coloursel_start(ctrl, dlg,
+            dlg_coloursel_start_target(ctrl, dlg, i,
                                 conf_get_int_int(conf, CONF_colours, i*3+0),
                                 conf_get_int_int(conf, CONF_colours, i*3+1),
                                 conf_get_int_int(conf, CONF_colours, i*3+2));
         }
     } else if (event == EVENT_CALLBACK) {
         if (ctrl == cd->button) {
-            int i = dlg_listbox_index(cd->listbox, dlg);
+            int i = -1;
             /*
              * Collect the results of the colour selector. Will
              * return nonzero on success, or zero if the colour
              * selector did nothing (user hit Cancel, for example).
+             * i is the index captured when the selector opened.
              */
-            if (dlg_coloursel_results(ctrl, dlg, &r, &g, &b)) {
+            if (dlg_coloursel_results_target(ctrl, dlg, &i, &r, &g, &b) &&
+                i >= 0) {
                 conf_set_int_int(conf, CONF_colours, i*3+0, r);
                 conf_set_int_int(conf, CONF_colours, i*3+1, g);
                 conf_set_int_int(conf, CONF_colours, i*3+2, b);
+                /* Updating RGB edits emits EN_CHANGE on Windows. Never let
+                 * a result for A rewrite the currently selected colour B. */
                 clear = false;
-                update = true;
+                update = dlg_listbox_index(cd->listbox, dlg) == i;
             }
         }
     }
@@ -1800,6 +1822,7 @@ void setup_config_box(struct controlbox *b, bool midsession,
         ctrl_alloc_with_free(b, sizeof(struct sessionsaver_data),
                              sessionsaver_data_free);
     memset(ssd, 0, sizeof(*ssd));
+    ssd->demo_sessions = config_demo_sessions;
     ssd->savedsession = dupstr("");
     ssd->midsession = midsession;
 
@@ -1905,7 +1928,7 @@ void setup_config_box(struct controlbox *b, bool midsession,
                     midsession ? "Save the current session settings" :
                     "Load, save or delete a stored session");
     ctrl_columns(s, 2, 75, 25);
-    get_sesslist(&ssd->sesslist, true);
+    sessionsaver_reload(ssd, true);
     ssd->editbox = ctrl_editbox(s, "Saved Sessions", 'e', 100,
                                 HELPCTX(session_saved),
                                 sessionsaver_handler, P(ssd), P(NULL));

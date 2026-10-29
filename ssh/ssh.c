@@ -1245,11 +1245,29 @@ void ssh_got_exitcode(Ssh *ssh, int exitcode)
 static int ssh_return_exitcode(Backend *be)
 {
     Ssh *ssh = container_of(be, Ssh, backend);
-    if (ssh->s && (!ssh->session_started || ssh->base_layer))
+    if (ssh->s && (seat_keep_until_backend_ends(ssh->seat) ||
+                   !ssh->session_started || ssh->base_layer))
         return -1;
     else
         return (ssh->exitcode >= 0 ? ssh->exitcode : INT_MAX);
 }
+
+#ifdef TEST_SSH_END
+/* Final socket-state fixture only. The test calls the actual production
+ * exitcode method above, never a test-only copy of its decision logic. */
+int ssh_test_backend_exitcode(Seat *seat, bool socket_alive, bool layer_alive,
+                              bool started, int status)
+{
+    Ssh ssh;
+    memset(&ssh, 0, sizeof(ssh));
+    ssh.seat = seat;
+    ssh.s = socket_alive ? (Socket *)&ssh : NULL;
+    ssh.base_layer = layer_alive ? (PacketProtocolLayer *)&ssh : NULL;
+    ssh.session_started = started;
+    ssh.exitcode = status;
+    return ssh_return_exitcode(&ssh.backend);
+}
+#endif
 
 /*
  * cfg_info for SSH is the protocol running in this session.

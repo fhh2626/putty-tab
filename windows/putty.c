@@ -1,5 +1,6 @@
 #include "putty.h"
 #include "storage.h"
+#include "putty-launch.h"
 
 extern bool sesslist_demo_mode;
 extern Filename *dialog_box_demo_screenshot_filename;
@@ -106,18 +107,23 @@ void gui_term_process_cmdline(Conf *conf, char *cmdline)
                     !arglist->args[arglistpos+1]) {
                     cmdline_error("%s expects input and output filenames", p);
                 } else {
-                    const char *infile =
-                        cmdline_arg_to_str(arglist->args[arglistpos++]);
+                    Filename *infile =
+                        cmdline_arg_to_filename(arglist->args[arglistpos++]);
                     terminal_demo_screenshot_filename =
                         cmdline_arg_to_filename(arglist->args[arglistpos++]);
-                    FILE *fp = fopen(infile, "rb");
+                    FILE *fp = f_open(infile, "rb", false);
                     if (!fp)
-                        cmdline_error("can't open input file '%s'", infile);
+                        cmdline_error("can't open input file '%s'", filename_to_str(infile));
+                    filename_free(infile);
                     demo_terminal_data = strbuf_new();
                     char buf[4096];
                     int retd;
-                    while ((retd = fread(buf, 1, sizeof(buf), fp)) > 0)
+                    while ((retd = fread(buf, 1, sizeof(buf), fp)) > 0) {
+                        if (demo_terminal_data->len > WIN_LAUNCH_MAX_BYTES - (size_t)retd)
+                            cmdline_error("demo input exceeds size limit");
                         put_data(demo_terminal_data, buf, retd);
+                    }
+                    if (ferror(fp)) cmdline_error("error reading demo input");
                     fclose(fp);
                 }
             } else if (*p != '-') {
@@ -186,12 +192,15 @@ static void demo_terminal_screenshot(void *ctx, unsigned long now)
 {
     HWND hwnd = (HWND)ctx;
     char *err = save_screenshot(hwnd, terminal_demo_screenshot_filename);
+    bool failed = err != NULL;
     if (err) {
         MessageBox(hwnd, err, "Demo screenshot failure", MB_OK | MB_ICONERROR);
         sfree(err);
     }
-    cleanup_exit(0);
+    cleanup_exit(failed ? 1 : 0);
 }
+
+
 
 void gui_terminal_ready(HWND hwnd, Seat *seat, Backend *backend)
 {

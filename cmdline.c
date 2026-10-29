@@ -52,7 +52,38 @@ static void cmdline_save_param(CmdlineArg *p, CmdlineArg *value, int pri)
     saves[pri].nsaved++;
 }
 
+static bool seen_hostname_argument;
+static bool seen_port_argument;
+static bool seen_verbose_option;
+static bool loaded_session;
+
 static char *cmdline_password = NULL;
+static bool cmdline_legacy_charset_seen = false;
+static bool cmdline_restrict_acl_seen = false;
+
+cmdline_load_error_fn cmdline_load_error = NULL;
+
+char *cmdline_take_password(void)
+{
+    char *p = cmdline_password;
+    cmdline_password = NULL;
+    return p;
+}
+
+void cmdline_reset_parse_state(void)
+{
+    seen_hostname_argument = false;
+    seen_port_argument = false;
+    seen_verbose_option = false;
+    loaded_session = false;
+    cmdline_legacy_charset_seen = false;
+    cmdline_restrict_acl_seen = false;
+}
+
+bool cmdline_seen_legacy_charset(void)
+{ return cmdline_legacy_charset_seen; }
+bool cmdline_seen_restrict_acl(void)
+{ return cmdline_restrict_acl_seen; }
 
 void cmdline_cleanup(void)
 {
@@ -81,8 +112,9 @@ void cmdline_cleanup(void)
  * SPR(K)_INCOMPLETE return means that we aren't capable of processing
  * the prompt and someone else should do it.
  */
-SeatPromptResult cmdline_get_passwd_input(
-    prompts_t *p, cmdline_get_passwd_input_state *state, bool restartable)
+static SeatPromptResult cmdline_get_passwd_input_from(
+    prompts_t *p, cmdline_get_passwd_input_state *state,
+    char **password_slot, bool restartable)
 {
     /*
      * We only handle prompts which don't echo (which we assume to be
@@ -110,10 +142,10 @@ SeatPromptResult cmdline_get_passwd_input(
      * after trying once, so that even if we free cmdline_password
      * below, we'll still remember that we _used_ to have one.)
      */
-    if (!cmdline_password)
+    if (!password_slot || !*password_slot)
         return SPR_INCOMPLETE;
 
-    prompt_set_result(p->prompts[0], cmdline_password);
+    prompt_set_result(p->prompts[0], *password_slot);
     state->tried = true;
 
     if (!restartable) {
@@ -122,12 +154,27 @@ SeatPromptResult cmdline_get_passwd_input(
          * a 'Restart Session' event, then wipe our copy of the
          * password out of memory.
          */
-        smemclr(cmdline_password, strlen(cmdline_password));
-        sfree(cmdline_password);
-        cmdline_password = NULL;
+        smemclr(*password_slot, strlen(*password_slot));
+        sfree(*password_slot);
+        *password_slot = NULL;
     }
 
     return SPR_OK;
+}
+
+SeatPromptResult cmdline_get_passwd_input(
+    prompts_t *p, cmdline_get_passwd_input_state *state, bool restartable)
+{
+    return cmdline_get_passwd_input_from(
+        p, state, &cmdline_password, restartable);
+}
+
+SeatPromptResult cmdline_get_passwd_input_explicit(
+    prompts_t *p, cmdline_get_passwd_input_state *state,
+    char **password, bool restartable)
+{
+    return cmdline_get_passwd_input_from(
+        p, state, password, restartable);
 }
 
 static void cmdline_report_unavailable(const char *p)
@@ -429,7 +476,10 @@ int cmdline_process_param(CmdlineArg *arg, CmdlineArg *nextarg,
         RETURN(2);
         /* This parameter must be processed immediately rather than being
          * saved. */
-        do_defaults(value, conf);
+        if (!do_defaults(value, conf)) {
+            if (cmdline_load_error)
+                cmdline_load_error(value);
+        }
         loaded_session = true;
         return 2;
     }
@@ -941,6 +991,7 @@ int cmdline_process_param(CmdlineArg *arg, CmdlineArg *nextarg,
     if (!strcmp(p, "-legacy-charset-handling") ||
         !strcmp(p, "-legacy_charset_handling")) {
         RETURN(1);
+        cmdline_legacy_charset_seen = true;
         if (!set_legacy_charset_handling(true)) {
             cmdline_report_unavailable(p);
             return ret;
@@ -954,6 +1005,7 @@ int cmdline_process_param(CmdlineArg *arg, CmdlineArg *nextarg,
     if (!strcmp(p, "-restrict-acl") || !strcmp(p, "-restrict_acl") ||
         !strcmp(p, "-restrictacl")) {
         RETURN(1);
+        cmdline_restrict_acl_seen = true;
         restrict_process_acl();
     }
 #endif

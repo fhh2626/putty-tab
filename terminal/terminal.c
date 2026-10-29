@@ -8066,6 +8066,21 @@ bool set_legacy_charset_handling(bool newvalue)
     return true;
 }
 
+void term_set_userpass_charset(Terminal *term, int mode)
+{
+    term->userpass_charset_override = mode;
+}
+
+bool term_get_userpass_utf8_override(Terminal *term)
+{
+    return term->userpass_utf8_override;
+}
+
+int term_get_userpass_charset(Terminal *term)
+{
+    return term->userpass_charset_override;
+}
+
 /*
  * Process some terminal data in the course of username/password
  * input.
@@ -8092,7 +8107,14 @@ SeatPromptResult term_get_userpass_input(Terminal *term, prompts_t *p)
          */
         p->data = s = term_userpass_state_new(term, p);
         p->spr = SPR_INCOMPLETE;
-        term->userpass_utf8_override = p->utf8 && terminal_use_utf8;
+        {
+            bool use_utf8 = terminal_use_utf8;
+            if (term->userpass_charset_override == 1)
+                use_utf8 = true;
+            else if (term->userpass_charset_override == 2)
+                use_utf8 = false;
+            term->userpass_utf8_override = p->utf8 && use_utf8;
+        }
         /* We only print the `name' caption if we have to... */
         if (p->name_reqd && p->name) {
             ptrlen plname = ptrlen_from_asciz(p->name);
@@ -8130,6 +8152,11 @@ void term_notify_minimised(Terminal *term, bool minimised)
 void term_notify_palette_changed(Terminal *term)
 {
     palette_reset(term, true);
+}
+
+const rgb *term_get_palette(Terminal *term)
+{
+    return term ? term->palette : NULL;
 }
 
 void term_notify_window_pos(Terminal *term, int x, int y)

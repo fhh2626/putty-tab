@@ -5,6 +5,22 @@
  */
 
 typedef struct WinGuiSeat WinGuiSeat;
+struct WinApp;
+struct WinLaunchContext;
+
+struct WinGuiPromptFns {
+    void (*hostkey)(
+        WinGuiSeat *wgs, const char *host, int port, const char *keytype,
+        const char *keystr, SeatDialogText *text, const char *help,
+        void (*callback)(void *ctx, SeatPromptResult result), void *cbctx);
+    void (*weak)(
+        WinGuiSeat *wgs, SeatDialogText *text, bool cached_hostkey,
+        void (*callback)(void *ctx, SeatPromptResult result), void *cbctx);
+    void (*logappend)(
+        WinGuiSeat *wgs, Filename *filename,
+        void (*callback)(void *ctx, int result), void *cbctx);
+    void (*cancel)(WinGuiSeat *wgs, void *cbctx);
+};
 
 struct PopupMenu {
     HMENU menu;
@@ -146,6 +162,44 @@ struct WinGuiSeat {
     WPARAM last_wm_mousemove_wParam, last_wm_ncmousemove_wParam;
     LPARAM last_wm_mousemove_lParam, last_wm_ncmousemove_lParam;
     wchar_t pending_surrogate;
+
+    /*
+     * Fields below are unused by the historical one-window front ends.
+     * They are unconditional so every translation unit sees one layout.
+     */
+    struct WinApp *app;
+    struct WinLaunchContext *launch_ctx;
+    uint64_t tab_id;
+    uint64_t attempt_generation;
+    uint64_t activation_epoch;
+    int pin_count;
+    Conf *source_conf;
+    bool user_cancelled;
+    bool session_started;
+    bool tabbed;
+    bool demo_null;
+    const struct WinGuiPromptFns *prompt_fns;
+    bool fatal_seen;
+    bool initialising_backend;
+    bool destroying;
+    bool pinned;
+    bool decision_pending;
+    bool error_shown;
+    bool has_pending_resize;
+    bool pending_resize_is_reconfig;
+    bool geometry_commit_in_progress;
+    bool dpi_geometry_suppressed;
+    bool preserve_accepted_grid;
+    bool in_reconcile;
+    int pending_cols, pending_rows;
+    bool attention;
+    char *fatal_message;
+    char *cmdline_password_local;
+    char *events_initial[128];
+    char *events_circular[128];
+    int events_ninitial, events_ncircular, events_circular_first;
+    HWND eventlog_hwnd;
+    HICON trust_icon;
 };
 
 extern const LogPolicyVtable win_gui_logpolicy_vt; /* in dialog.c */

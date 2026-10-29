@@ -664,8 +664,14 @@ static void ssh2_userauth_process_queue(PacketProtocolLayer *ppl)
 
     if (*s->authplugin_cmd) {
         s->authplugin_plug.vt = &authplugin_plugvt;
-        s->authplugin = platform_start_subprocess(
-            s->authplugin_cmd, &s->authplugin_plug, "plugin", NULL);
+        const void *launch_ctx = logctx_launch_context(s->ppl.logctx);
+        s->authplugin = launch_ctx
+            ? platform_start_subprocess_with_ctx(
+                s->authplugin_cmd, &s->authplugin_plug, "plugin", NULL,
+                launch_ctx)
+            : platform_start_subprocess_with_cwd(
+                s->authplugin_cmd, &s->authplugin_plug, "plugin", NULL,
+                logctx_launch_cwd_utf8(s->ppl.logctx));
         ppl_logevent("Started authentication plugin: %s", s->authplugin_cmd);
     }
 

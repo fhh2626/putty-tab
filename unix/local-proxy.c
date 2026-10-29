@@ -68,6 +68,21 @@ char *platform_setup_local_proxy(Socket *socket, const char *cmd)
     return start_subprocess_fd_socket(socket, cmd, NULL);
 }
 
+char *platform_setup_local_proxy_with_cwd(Socket *socket, const char *cmd,
+                                          const char *cwd_utf8)
+{
+    /* Unix tabbed mode is outside this change; keep the historical cwd. */
+    (void)cwd_utf8;
+    return platform_setup_local_proxy(socket, cmd);
+}
+
+char *platform_setup_local_proxy_with_ctx(Socket *socket, const char *cmd,
+                                          const void *launch_ctx)
+{
+    (void)launch_ctx;
+    return platform_setup_local_proxy(socket, cmd);
+}
+
 Socket *platform_new_connection(SockAddr *addr, const char *hostname,
                                 int port, bool privport,
                                 bool oobinline, bool nodelay, bool keepalive,
@@ -123,4 +138,20 @@ Socket *platform_start_subprocess(
     }
 
     return socket;
+}
+
+Socket *platform_start_subprocess_with_cwd(
+    const char *cmd, Plug *plug, const char *pfx, SubprocessWaiter **waiter,
+    const char *cwd_utf8)
+{
+    (void)cwd_utf8;
+    return platform_start_subprocess(cmd, plug, pfx, waiter);
+}
+
+Socket *platform_start_subprocess_with_ctx(
+    const char *cmd, Plug *plug, const char *pfx, SubprocessWaiter **waiter,
+    const void *launch_ctx)
+{
+    (void)launch_ctx;
+    return platform_start_subprocess(cmd, plug, pfx, waiter);
 }

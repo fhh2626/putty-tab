@@ -121,6 +121,10 @@ DeferredSocketOpener *local_proxy_opener(
 void local_proxy_opener_set_socket(DeferredSocketOpener *opener,
                                    Socket *socket);
 char *platform_setup_local_proxy(Socket *socket, const char *cmd);
+char *platform_setup_local_proxy_with_cwd(Socket *socket, const char *cmd,
+                                          const char *cwd_utf8);
+char *platform_setup_local_proxy_with_ctx(Socket *socket, const char *cmd,
+                                          const void *launch_ctx);
 
 #include "cproxy.h"
 

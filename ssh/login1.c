@@ -110,6 +110,8 @@ static void ssh1_login_free(PacketProtocolLayer *ppl)
     struct ssh1_login_state *s =
         container_of(ppl, struct ssh1_login_state, ppl);
 
+    seat_cancel_prompts_for_context(ppl_get_iseat(&s->ppl).seat, s);
+
     if (s->successor_layer)
         ssh_ppl_free(s->successor_layer);
 
