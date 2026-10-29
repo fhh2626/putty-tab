@@ -651,6 +651,119 @@ static void app_activate(WinApp *app, WinGuiSeat *wgs)
         SetFocus(wgs->term_hwnd);
 }
 
+/* Size the shared frame from this session's configured rows and columns.
+ * Only the sole tab does this: the frame is created at a fixed 900x600 before
+ * any Conf exists, but a later tab must not snap that frame or refit the
+ * sessions already in it. The caller holds the geometry guard across the
+ * first fit so the configured font and grid survive long enough to measure. */
+static void app_size_frame_to_conf(WinApp *app, WinGuiSeat *wgs)
+{
+    if (!app || !app->hwnd || !wgs || !wgs->conf || !wgs->term_hwnd)
+        return;
+    if (app->fullscreen || IsZoomed(app->hwnd) || IsIconic(app->hwnd))
+        return;
+    if (wgs->font_width < 1 || wgs->font_height < 1)
+        return;
+
+    int cols = conf_get_int(wgs->conf, CONF_width);
+    int rows = conf_get_int(wgs->conf, CONF_height);
+    if (cols < 1 || rows < 1)
+        return;
+    int border = conf_get_int(wgs->conf, CONF_window_border);
+    if (border < 0)
+        border = 0;
+
+    RECT frame, child;
+    if (!GetWindowRect(app->hwnd, &frame) || !GetClientRect(wgs->term_hwnd, &child))
+        return;
+    int child_w = child.right - child.left;
+    int child_h = child.bottom - child.top;
+    int width = (frame.right - frame.left) - child_w +
+        cols * wgs->font_width + 2 * border;
+    int height = (frame.bottom - frame.top) - child_h +
+        rows * wgs->font_height + 2 * border;
+    if (width < 1)
+        width = 1;
+    if (height < 1)
+        height = 1;
+
+    bool have_limit = false;
+    int max_w = 0, max_h = 0;
+    MONITORINFO mi = { sizeof(mi) };
+    if (GetMonitorInfo(MonitorFromWindow(app->hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+        max_w = mi.rcWork.right - mi.rcWork.left;
+        max_h = mi.rcWork.bottom - mi.rcWork.top;
+        if (max_w > 0 && max_h > 0) {
+            have_limit = true;
+            if (width > max_w)
+                width = max_w;
+            if (height > max_h)
+                height = max_h;
+        }
+    }
+
+    SetWindowPos(app->hwnd, NULL, 0, 0, width, height,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+
+    /* The tab strip can change height after the frame width changes, so a
+     * single measurement can still be one cell short. Each pass grows the
+     * short axis only, and a clamped axis does not block the other. */
+    for (int pass = 0; pass < 3; pass++) {
+        if (!GetWindowRect(app->hwnd, &frame) || !GetClientRect(wgs->term_hwnd, &child))
+            return;
+        int have_w = (child.right - child.left) - 2 * border;
+        int have_h = (child.bottom - child.top) - 2 * border;
+        int fit_cols = have_w > 0 ? have_w / wgs->font_width : 0;
+        int fit_rows = have_h > 0 ? have_h / wgs->font_height : 0;
+        int grow_w = fit_cols < cols ? (cols - fit_cols) * wgs->font_width : 0;
+        int grow_h = fit_rows < rows ? (rows - fit_rows) * wgs->font_height : 0;
+        int cur_w = frame.right - frame.left;
+        int cur_h = frame.bottom - frame.top;
+        int new_w = cur_w;
+        int new_h = cur_h;
+        if (grow_w && (!have_limit || cur_w + grow_w <= max_w))
+            new_w = cur_w + grow_w;
+        if (grow_h && (!have_limit || cur_h + grow_h <= max_h))
+            new_h = cur_h + grow_h;
+        if (new_w == cur_w && new_h == cur_h)
+            break;
+        SetWindowPos(app->hwnd, NULL, 0, 0, new_w, new_h,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+/* RESIZE_DISABLED does not refit the grid during reconcile. If the work area
+ * clamped the frame, shrink the grid to the visible client instead of
+ * leaving columns past the edge. A client that can hold the configured grid
+ * is left alone. */
+static void app_fit_locked_grid(WinGuiSeat *wgs)
+{
+    if (!wgs || !wgs->term || !wgs->term_hwnd || !wgs->conf)
+        return;
+    if (conf_get_int(wgs->conf, CONF_resize_action) != RESIZE_DISABLED)
+        return;
+    if (wgs->font_width < 1 || wgs->font_height < 1)
+        return;
+    RECT child;
+    if (!GetClientRect(wgs->term_hwnd, &child))
+        return;
+    int border = conf_get_int(wgs->conf, CONF_window_border);
+    if (border < 0)
+        border = 0;
+    int cols = (child.right - child.left - 2 * border) / wgs->font_width;
+    int rows = (child.bottom - child.top - 2 * border) / wgs->font_height;
+    if (cols < 1)
+        cols = 1;
+    if (rows < 1)
+        rows = 1;
+    if (cols < wgs->term->cols || rows < wgs->term->rows)
+        term_size(wgs->term, rows, cols,
+                  conf_get_int(wgs->conf, CONF_savelines));
+    /* Recompute the padding around the smaller grid. RESIZE_DISABLED will
+     * not change the size again. */
+    win_tab_reconcile(wgs);
+}
+
 static void app_add_tab(WinApp *app, WinGuiSeat *wgs)
 {
     if (app->nseats >= app->seatcap) {
@@ -660,8 +773,18 @@ static void app_add_tab(WinApp *app, WinGuiSeat *wgs)
     }
     app->seats[app->nseats++] = wgs;
     app_refresh_tabs(app);
+    /* The first tab establishes the frame. Further tabs keep it. */
+    bool establish = app->nseats == 1 && wgs->term_hwnd &&
+        !app->fullscreen && !IsZoomed(app->hwnd) && !IsIconic(app->hwnd);
+    if (establish)
+        wgs->geometry_commit_in_progress = true;
     app_activate(app, wgs);
+    if (establish)
+        app_size_frame_to_conf(app, wgs);
+    wgs->geometry_commit_in_progress = false;
     app_layout(app);
+    if (establish)
+        app_fit_locked_grid(wgs);
     app_notify_window_state(app);
 }
 

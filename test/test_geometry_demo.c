@@ -235,15 +235,35 @@ int test_geometry_demo(Conf *defaults)
     _snwprintf(path2, lenof(path2), L"%sputty-geometry-%lu-\x4e8c.png", temp, GetCurrentProcessId());
     _snwprintf(cancelled, lenof(cancelled), L"%sputty-geometry-%lu-cancel.png", temp, GetCurrentProcessId());
     DeleteFileW(path1); DeleteFileW(path2); DeleteFileW(cancelled);
+    conf_set_int(conf, CONF_width, 100);
+    conf_set_int(conf, CONF_height, 36);
     win_app_submit(app, demo_request(conf, path1));
     win_app_drain(app);
     WinGuiSeat *a = win_app_seat(app, 1);
     CHECK(a && a->term && a->backend && a->demo_null, "real demo terminal uses null backend");
+    CHECK(a && a->term && a->term->cols == 100 && a->term->rows == 36,
+          "first tab adopts configured 100x36");
+    RECT sized;
+    GetWindowRect(win_app_hwnd(app), &sized);
+    CHECK(sized.right - sized.left != 900 || sized.bottom - sized.top != 600,
+          "first tab replaces the fixed 900x600 frame");
+    conf_set_int(conf, CONF_width, 40);
+    conf_set_int(conf, CONF_height, 12);
+    RECT before_second;
+    GetWindowRect(win_app_hwnd(app), &before_second);
     win_app_submit(app, demo_request(conf, path2));
     win_app_drain(app);
     WinGuiSeat *b = win_app_seat(app, 2);
     CHECK(b && b->term && b->backend, "second real terminal");
     if (!a || !b) goto done;
+    RECT after_second;
+    GetWindowRect(win_app_hwnd(app), &after_second);
+    CHECK(EqualRect(&before_second, &after_second),
+          "second tab does not snap the frame to its configured size");
+    CHECK(a->term->cols == 100 && a->term->rows == 36,
+          "opening a second tab keeps the first grid");
+    CHECK(b->term->cols == a->term->cols && b->term->rows == a->term->rows,
+          "second tab adopts the established frame grid");
     RECT before, after;
     GetWindowRect(win_app_hwnd(app), &before);
     select_tab(app, 0);
@@ -567,6 +587,49 @@ int test_geometry_demo(Conf *defaults)
 
   done:
     win_app_shutdown(app);
+    /* A locked resize that cannot fit the work area must shrink and center
+     * instead of painting past the client edge. Run after the main frame is
+     * gone so the two controllers do not share the_app. */
+    {
+        Conf *locked = conf_copy(conf);
+        conf_set_int(locked, CONF_resize_action, RESIZE_DISABLED);
+        conf_set_int(locked, CONF_width, 4000);
+        conf_set_int(locked, CONF_height, 400);
+        conf_set_bool(locked, CONF_warn_on_close, false);
+        WinApp *locked_app = win_app_new_with_effects(hinst, &effects);
+        CHECK(locked_app != NULL, "locked-resize frame");
+        if (locked_app) {
+            win_app_submit(locked_app, demo_request(locked, NULL));
+            win_app_drain(locked_app);
+            WinGuiSeat *s = NULL;
+            for (uint64_t id = 1; id < 64; id++) {
+                WinGuiSeat *cand = win_app_seat(locked_app, id);
+                if (cand) {
+                    s = cand;
+                    break;
+                }
+            }
+            CHECK(s && s->term && s->term_hwnd, "locked-resize tab");
+            if (s && s->term && s->term_hwnd) {
+                RECT client;
+                GetClientRect(s->term_hwnd, &client);
+                int border = conf_get_int(s->conf, CONF_window_border);
+                int fit_cols = (client.right - 2 * border) / s->font_width;
+                int fit_rows = (client.bottom - 2 * border) / s->font_height;
+                if (fit_cols < 1) fit_cols = 1;
+                if (fit_rows < 1) fit_rows = 1;
+                CHECK(s->term->cols < 4000 && s->term->rows < 400,
+                      "clamped locked grid is smaller than the request");
+                CHECK(s->term->cols == fit_cols && s->term->rows == fit_rows,
+                      "clamped locked grid matches the visible client");
+                CHECK(s->offset_width == (client.right - s->font_width * s->term->cols) / 2 &&
+                      s->offset_height == (client.bottom - s->font_height * s->term->rows) / 2,
+                      "clamped locked grid is centered in the client");
+            }
+            win_app_shutdown(locked_app);
+        }
+        conf_free(locked);
+    }
     conf_free(conf);
     DeleteFileW(path1); DeleteFileW(path2); DeleteFileW(cancelled);
     if (hr == S_OK || hr == S_FALSE) CoUninitialize();
