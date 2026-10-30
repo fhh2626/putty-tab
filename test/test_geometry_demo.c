@@ -285,6 +285,60 @@ int test_geometry_demo(Conf *defaults)
         SendMessageW(tabs, WM_LBUTTONUP, 0, at);
         CHECK(GetFocus() == b->term_hwnd,
               "clicking the selected tab returns focus to its terminal");
+        RECT first_item;
+        CHECK(TabCtrl_GetItemRect(tabs, 0, &first_item) &&
+              first_item.right - first_item.left == item.right - item.left,
+              "both tabs share one width");
+        /* Equal width alone is what TCS_FIXEDWIDTH already guaranteed.
+         * The old code also stretched two tabs to half the strip (capped at
+         * 240 DIP), so require the content width to stay under that. */
+        {
+            int dpi = 96;
+            typedef UINT (WINAPI *GetDpiFn)(HWND);
+            GetDpiFn get_dpi = (GetDpiFn)GetProcAddress(
+                GetModuleHandleA("user32.dll"), "GetDpiForWindow");
+            if (get_dpi) {
+                UINT got = get_dpi(win_app_hwnd(app));
+                if (got >= 96)
+                    dpi = (int)got;
+            }
+            HDC dc = GetDC(tabs);
+            HFONT font = (HFONT)SendMessageW(tabs, WM_GETFONT, 0, 0);
+            HGDIOBJ oldfont = font ? SelectObject(dc, font) : NULL;
+            int widest = 0;
+            WinGuiSeat *seats[2] = { a, b };
+            for (int i = 0; i < 2; i++) {
+                const wchar_t *title = win_tab_title(seats[i]);
+                wchar_t buf[160];
+                _snwprintf(buf, lenof(buf), L"%s", title ? title : L"Terminal");
+                buf[lenof(buf) - 1] = 0;
+                SIZE sz;
+                if (dc && GetTextExtentPoint32W(dc, buf, (int)wcslen(buf), &sz) &&
+                    sz.cx > widest)
+                    widest = sz.cx;
+            }
+            if (oldfont)
+                SelectObject(dc, oldfont);
+            if (dc)
+                ReleaseDC(tabs, dc);
+            int item_w = item.right - item.left;
+            /* pad_left + gap + close + close_pad + slack, plus a few pixels
+             * the tab control may add around the size we set. */
+            int overhead = MulDiv(8 + 4 + 16 + 12, dpi, 96) + 2 + 8;
+            RECT frame;
+            GetClientRect(win_app_hwnd(app), &frame);
+            int old_share = frame.right / 2;
+            int old_cap = MulDiv(240, dpi, 96);
+            int old_min = MulDiv(112, dpi, 96);
+            if (old_share > old_cap)
+                old_share = old_cap;
+            if (old_share < old_min)
+                old_share = old_min;
+            CHECK(widest > 0 && item_w <= widest + overhead,
+                  "tab width tracks the title instead of the strip");
+            CHECK(item_w < old_share,
+                  "tabs stay narrower than the old equal-share width");
+        }
     }
     RECT before, after;
     GetWindowRect(win_app_hwnd(app), &before);

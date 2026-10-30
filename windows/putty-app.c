@@ -555,23 +555,81 @@ static void app_retitle(WinApp *app)
         SetWindowTextW(app->hwnd, L"PuTTY");
 }
 
+/* Sizes shared by the width calculation, the close cross and its hit
+ * target. close_pad is the gap between the cross and the tab edge; the tab
+ * border is drawn inside the item, so this has to be wider than the border.
+ * slack stops DrawText from ellipsizing a title that measured equal to the
+ * text rectangle. */
+struct TabStripMetrics {
+    int pad_left, gap, close_w, close_pad, vpad;
+    int min_w, max_w, height, slack;
+};
+
+static struct TabStripMetrics tab_strip_metrics(const WinApp *app)
+{
+    int dpi = app && app->ui_dpi >= 96 ? app->ui_dpi : 96;
+    struct TabStripMetrics m;
+    m.pad_left = MulDiv(8, dpi, 96);
+    m.gap = MulDiv(4, dpi, 96);
+    m.close_w = MulDiv(16, dpi, 96);
+    m.close_pad = MulDiv(12, dpi, 96);
+    m.vpad = MulDiv(5, dpi, 96);
+    m.min_w = MulDiv(72, dpi, 96);
+    m.max_w = MulDiv(220, dpi, 96);
+    m.height = MulDiv(26, dpi, 96);
+    m.slack = 2;
+    return m;
+}
+
+/* Width of the widest title in the strip, measured with the tab font. */
+static int app_tab_title_extent(WinApp *app)
+{
+    if (!app->tabs)
+        return 0;
+    HDC dc = GetDC(app->tabs);
+    if (!dc)
+        return 0;
+    HGDIOBJ old = app->tab_font ? SelectObject(dc, app->tab_font) : NULL;
+    int widest = 0;
+    for (size_t i = 0; i < app->nseats; i++) {
+        const wchar_t *title = win_tab_title(app->seats[i]);
+        wchar_t buf[160];
+        _snwprintf(buf, lenof(buf), L"%s%s",
+                   app->seats[i]->attention ? L"! " : L"",
+                   title ? title : L"Terminal");
+        buf[lenof(buf) - 1] = 0;
+        SIZE sz;
+        if (GetTextExtentPoint32W(dc, buf, (int)wcslen(buf), &sz) &&
+            sz.cx > widest)
+            widest = sz.cx;
+    }
+    if (old)
+        SelectObject(dc, old);
+    ReleaseDC(app->tabs, dc);
+    return widest;
+}
+
 /* Titles have different lengths. Without a shared item size the tab control
  * sizes each tab to its text, so the strip looks uneven. Give every tab the
- * same width: an equal share of the strip, clamped so one tab is not huge and
- * a crowded strip scrolls instead of shrinking to nothing. */
+ * same width, wide enough for the longest title but not wider, so two or
+ * three tabs do not stretch across the whole strip. A crowded strip falls
+ * back to an equal share and scrolls rather than shrinking to nothing. */
 static void app_unify_tab_widths(WinApp *app, int strip_width)
 {
     if (!app->tabs || app->nseats == 0 || strip_width <= 0)
         return;
-    int dpi = app->ui_dpi >= 96 ? app->ui_dpi : 96;
-    int min_w = MulDiv(112, dpi, 96);
-    int max_w = MulDiv(240, dpi, 96);
-    int width = strip_width / (int)app->nseats;
-    if (width > max_w)
-        width = max_w;
-    if (width < min_w)
-        width = min_w;
-    int height = MulDiv(26, dpi, 96);
+    struct TabStripMetrics m = tab_strip_metrics(app);
+    int width = app_tab_title_extent(app) + m.pad_left + m.gap +
+        m.close_w + m.close_pad + m.slack;
+    if (width < m.min_w)
+        width = m.min_w;
+    if (width > m.max_w)
+        width = m.max_w;
+    if ((long)width * (long)app->nseats > strip_width) {
+        int share = strip_width / (int)app->nseats;
+        width = share < m.min_w ? m.min_w : share;
+    }
+    int height = m.height;
     if (width == app->tab_item_w && height == app->tab_item_h)
         return;
     SendMessageW(app->tabs, TCM_SETITEMSIZE, 0, MAKELPARAM(width, height));
@@ -1211,16 +1269,29 @@ static int tab_hit(WinApp *app, POINT pt)
     return (int)SendMessageW(app->tabs, TCM_HITTEST, 0, (LPARAM)&hit);
 }
 
+/* Where the close cross is drawn, and therefore where it is clickable. */
+static RECT tab_close_rect(WinApp *app, RECT item)
+{
+    struct TabStripMetrics m = tab_strip_metrics(app);
+    RECT r = item;
+    r.right -= m.close_pad;
+    r.left = r.right - m.close_w;
+    r.top += m.vpad;
+    r.bottom -= m.vpad;
+    if (r.left < item.left)
+        r.left = item.left;
+    if (r.top > r.bottom)
+        r.top = r.bottom;
+    return r;
+}
+
 static bool point_on_close(WinApp *app, HWND tabs, int index, POINT pt)
 {
     RECT rc;
     if (index < 0 || !TabCtrl_GetItemRect(tabs, index, &rc))
         return false;
-    int dpi = app && app->ui_dpi >= 96 ? app->ui_dpi : 96;
-    int margin = MulDiv(18, dpi, 96);
-    int pad = MulDiv(4, dpi, 96);
-    return pt.x >= rc.right - margin && pt.x < rc.right - MulDiv(2, dpi, 96) &&
-        pt.y >= rc.top + pad && pt.y < rc.bottom - pad;
+    RECT close_rc = tab_close_rect(app, rc);
+    return PtInRect(&close_rc, pt) != 0;
 }
 
 static LRESULT CALLBACK tab_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -1410,6 +1481,9 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             RECT rc = di->rcItem;
             FillRect(di->hDC, &rc, (HBRUSH)(COLOR_BTNFACE + 1));
             if (index >= 0 && (size_t)index < app->nseats) {
+                int saved = SaveDC(di->hDC);
+                if (saved && app->tab_font)
+                    SelectObject(di->hDC, app->tab_font);
                 const wchar_t *title = win_tab_title(app->seats[index]);
                 wchar_t buf[160];
                 _snwprintf(buf, lenof(buf), L"%s%s",
@@ -1417,14 +1491,22 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                            title ? title : L"Terminal");
                 buf[lenof(buf) - 1] = 0;
                 SetBkMode(di->hDC, TRANSPARENT);
+                struct TabStripMetrics m = tab_strip_metrics(app);
+                RECT close_rc = tab_close_rect(app, rc);
                 RECT text = rc;
-                text.left += 6;
-                text.right -= 20;
+                text.left += m.pad_left;
+                text.right = close_rc.left - m.gap;
+                if (text.right < text.left)
+                    text.right = text.left;
                 DrawTextW(di->hDC, buf, -1, &text,
-                          DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                          DT_LEFT | DT_VCENTER | DT_SINGLELINE |
+                          DT_END_ELLIPSIS | DT_NOPREFIX);
                 if (index == app->hover_tab)
-                    DrawTextW(di->hDC, L"\u00D7", -1, &rc,
-                              DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                    DrawTextW(di->hDC, L"\u00D7", -1, &close_rc,
+                              DT_CENTER | DT_VCENTER | DT_SINGLELINE |
+                              DT_NOPREFIX);
+                if (saved)
+                    RestoreDC(di->hDC, saved);
             }
             return TRUE;
         }
@@ -1607,8 +1689,12 @@ void win_app_note_title(WinApp *app, WinGuiSeat *wgs)
 {
     if (!app)
         return;
-    if (app->tabs)
+    if (app->tabs) {
+        RECT frame;
+        if (app->hwnd && GetClientRect(app->hwnd, &frame))
+            app_unify_tab_widths(app, frame.right);
         InvalidateRect(app->tabs, NULL, TRUE);
+    }
     if (wgs && app->active == wgs)
         app_retitle(app);
 }
