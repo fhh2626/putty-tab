@@ -324,7 +324,7 @@ int test_geometry_demo(Conf *defaults)
             int item_w = item.right - item.left;
             /* pad_left + gap + close + close_pad + slack, plus a few pixels
              * the tab control may add around the size we set. */
-            int overhead = MulDiv(8 + 4 + 16 + 12, dpi, 96) + 2 + 8;
+            int overhead = MulDiv(8 + 4 + 16 + 8, dpi, 96) + 2 + 8;
             RECT frame;
             GetClientRect(win_app_hwnd(app), &frame);
             int old_share = frame.right / 2;

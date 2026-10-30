@@ -572,7 +572,7 @@ static struct TabStripMetrics tab_strip_metrics(const WinApp *app)
     m.pad_left = MulDiv(8, dpi, 96);
     m.gap = MulDiv(4, dpi, 96);
     m.close_w = MulDiv(16, dpi, 96);
-    m.close_pad = MulDiv(12, dpi, 96);
+    m.close_pad = MulDiv(8, dpi, 96);
     m.vpad = MulDiv(5, dpi, 96);
     m.min_w = MulDiv(72, dpi, 96);
     m.max_w = MulDiv(220, dpi, 96);
