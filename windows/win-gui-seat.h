@@ -177,6 +177,7 @@ struct WinGuiSeat {
     bool user_cancelled;
     bool session_started;
     bool tabbed;
+    bool alt_menu_pending; /* left Alt down, not yet combined with another key */
     bool demo_null;
     const struct WinGuiPromptFns *prompt_fns;
     bool fatal_seen;

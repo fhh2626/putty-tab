@@ -243,10 +243,19 @@ int test_geometry_demo(Conf *defaults)
     CHECK(a && a->term && a->backend && a->demo_null, "real demo terminal uses null backend");
     CHECK(a && a->term && a->term->cols == 100 && a->term->rows == 36,
           "first tab adopts configured 100x36");
+    CHECK(a && a->caretbm != NULL,
+          "tabbed terminal has an invisible caret bitmap, not a solid caret");
     RECT sized;
     GetWindowRect(win_app_hwnd(app), &sized);
     CHECK(sized.right - sized.left != 900 || sized.bottom - sized.top != 600,
           "first tab replaces the fixed 900x600 frame");
+    SetFocus(win_app_hwnd(app));
+    CHECK(a && GetFocus() == a->term_hwnd,
+          "frame focus is forwarded to the active terminal");
+    win_app_begin_modal(app);
+    win_app_end_modal(app);
+    CHECK(a && GetFocus() == a->term_hwnd,
+          "re-enabling the frame returns keyboard focus to the terminal");
     conf_set_int(conf, CONF_width, 40);
     conf_set_int(conf, CONF_height, 12);
     RECT before_second;
@@ -264,6 +273,19 @@ int test_geometry_demo(Conf *defaults)
           "opening a second tab keeps the first grid");
     CHECK(b->term->cols == a->term->cols && b->term->rows == a->term->rows,
           "second tab adopts the established frame grid");
+    {
+        HWND tabs = FindWindowExW(win_app_hwnd(app), NULL, WC_TABCONTROLW, NULL);
+        int sel = TabCtrl_GetCurSel(tabs);
+        RECT item;
+        CHECK(tabs && sel == 1 && TabCtrl_GetItemRect(tabs, sel, &item),
+              "second tab is the selected tab item");
+        SetFocus(tabs);
+        LPARAM at = MAKELPARAM(item.left + 8, (item.top + item.bottom) / 2);
+        SendMessageW(tabs, WM_LBUTTONDOWN, MK_LBUTTON, at);
+        SendMessageW(tabs, WM_LBUTTONUP, 0, at);
+        CHECK(GetFocus() == b->term_hwnd,
+              "clicking the selected tab returns focus to its terminal");
+    }
     RECT before, after;
     GetWindowRect(win_app_hwnd(app), &before);
     select_tab(app, 0);

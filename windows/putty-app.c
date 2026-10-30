@@ -1268,7 +1268,18 @@ static LRESULT CALLBACK tab_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         } else if (msg == WM_CAPTURECHANGED) {
             app->pressed_close_id = 0;
         }
-        return CallWindowProcW(app->tab_orig, hwnd, msg, wp, lp);
+        LRESULT result = CallWindowProcW(app->tab_orig, hwnd, msg, wp, lp);
+        /* Clicking the tab that is already selected does not send
+         * TCN_SELCHANGE, so the tab control keeps the keyboard and
+         * typed characters never reach the terminal. */
+        if (msg == WM_LBUTTONUP && !app->pressed_close_id) {
+            int sel = TabCtrl_GetCurSel(hwnd);
+            if (sel >= 0 && (size_t)sel < app->nseats &&
+                app->seats[sel] && app->seats[sel]->term_hwnd &&
+                IsWindowVisible(app->seats[sel]->term_hwnd))
+                SetFocus(app->seats[sel]->term_hwnd);
+        }
+        return result;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
@@ -1297,10 +1308,27 @@ static void win_app_apply_dpi_change(WinApp *app, int xdpi, int ydpi, const RECT
     enqueue_op(app, op);
 }
 
+/* Keyboard input is delivered only to the focused child. Dialogs and
+ * security prompts disable the frame, and re-enabling it leaves focus on
+ * the frame itself, which does not handle keys. */
+static void focus_active_terminal(WinApp *app)
+{
+    if (!app || !app->hwnd || !IsWindowEnabled(app->hwnd))
+        return;
+    HWND term = app->active ? app->active->term_hwnd : NULL;
+    if (!term || !IsWindow(term) || !IsWindowVisible(term))
+        return;
+    if (GetFocus() != term)
+        SetFocus(term);
+}
+
 static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     WinApp *app = the_app;
     switch (msg) {
+      case WM_SETFOCUS:
+        focus_active_terminal(app);
+        return 0;
       case WM_INITMENUPOPUP:
         if (app && (HMENU)wp == app->saved_menu)
             win_tab_fill_saved_menu(app->saved_menu);
@@ -2575,8 +2603,14 @@ static void refresh_enabled(WinApp *app)
     bool block = app->ui.pending > 0 || app->ui.active != WIN_UI_NONE || app->confirm_open || app->reconfig_open ||
         app->modal_depth > 0 || win_prompt_blocks() > 0;
     win_clip_barrier(app->clipboard, block);
+    bool was_enabled = app->hwnd && IsWindow(app->hwnd) &&
+        IsWindowEnabled(app->hwnd);
     if (app->hwnd && IsWindow(app->hwnd))
         EnableWindow(app->hwnd, block ? FALSE : TRUE);
+    /* Only when a prompt or dialog has just released the frame. Calling
+     * this on every refresh would pull focus out of the tab strip. */
+    if (!block && !was_enabled)
+        focus_active_terminal(app);
     if (app->config_hwnd && IsWindow(app->config_hwnd))
         win_new_config_enable(app->config_hwnd,
                               !block && app->draft_state == DRAFT_OPEN);

@@ -128,6 +128,7 @@ static void setup_clipboards(Terminal *, Conf *);
 static void reset_window(WinGuiSeat *wgs, int reinit);
 
 static void flash_window(WinGuiSeat *wgs, int mode);
+static void create_caret_bitmap(WinGuiSeat *wgs);
 static void sys_cursor_update(WinGuiSeat *wgs);
 static bool get_fullscreen_rect(WinGuiSeat *wgs, RECT *ss);
 static bool get_workingarea_rect(WinGuiSeat *wgs, RECT *ss);
@@ -3111,6 +3112,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
         return 0;
       case WM_SETFOCUS:
         term_set_focus(wgs->term, true);
+        if (wgs->tabbed && !wgs->caretbm)
+            create_caret_bitmap(wgs);
         CreateCaret(hwnd, wgs->caretbm, wgs->font_width, wgs->font_height);
         ShowCaret(hwnd);
         flash_window(wgs, 0);               /* stop */
@@ -3477,6 +3480,30 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT message,
       case WM_SYSKEYUP:
         if (tab_background(wgs))
             return 0;
+#ifdef PUTTY_TABBED_GUI
+        /* The menu bar belongs to the frame. A focused terminal child
+         * otherwise swallows a lone left Alt, so the menu never opens.
+         * Right Alt stays a terminal modifier. Another key before the
+         * Alt release cancels the menu, matching Windows. */
+        if (wgs->tabbed && wParam == VK_MENU &&
+            !(HIWORD(lParam) & KF_EXTENDED)) {
+            bool up = message == WM_KEYUP || message == WM_SYSKEYUP;
+            if (!up) {
+                wgs->alt_menu_pending = true;
+                return 0;
+            }
+            bool open_menu = wgs->alt_menu_pending;
+            wgs->alt_menu_pending = false;
+            if (open_menu) {
+                HWND frame = GetParent(hwnd);
+                if (frame)
+                    SendMessage(frame, WM_SYSCOMMAND, SC_KEYMENU, 0);
+            }
+            return 0;
+        }
+        if (wgs->tabbed)
+            wgs->alt_menu_pending = false;
+#endif
         /*
          * Add the scan code and keypress timing to the random
          * number noise.
@@ -6526,6 +6553,10 @@ WinGuiSeat *win_tab_create(WinApp *app, HWND parent, Conf *conf,
     SetWindowLongPtr(wgs->term_hwnd, GWLP_USERDATA, (LONG_PTR)wgs);
     init_dpi_info(wgs);
     init_fonts(wgs, 0, 0);
+    /* Only build the bitmap here. CreateCaret is per thread, so creating one
+     * for a tab that does not have focus would take the caret away from the
+     * tab that does. WM_SETFOCUS creates it for the tab that gets focus. */
+    create_caret_bitmap(wgs);
     init_palette(wgs);
     wgs->term = term_init(wgs->conf, &wgs->ucsdata, &wgs->termwin);
     term_set_userpass_charset(
@@ -6548,6 +6579,28 @@ WinGuiSeat *win_tab_create(WinApp *app, HWND parent, Conf *conf,
     if (wgs->fatal_seen)
         win_app_on_remote_exit(wgs->app, wgs);
     return wgs;
+}
+
+/* PuTTY paints its own cursor, so the system caret is only there for
+ * accessibility and must stay invisible. A NULL bitmap asks Windows for a
+ * solid caret, which it XORs onto the screen: that shows as an inverted
+ * block over the cell and leaves inverted ghosts behind whenever the cell
+ * is repainted between ShowCaret and HideCaret. */
+static void create_caret_bitmap(WinGuiSeat *wgs)
+{
+    if (!wgs)
+        return;
+    if (wgs->caretbm) {
+        DeleteObject(wgs->caretbm);
+        wgs->caretbm = NULL;
+    }
+    if (wgs->font_width <= 0 || wgs->font_height <= 0)
+        return;
+    int size = (wgs->font_width + 15) / 16 * 2 * wgs->font_height;
+    char *bits = snewn(size, char);
+    memset(bits, 0, size);
+    wgs->caretbm = CreateBitmap(wgs->font_width, wgs->font_height, 1, 1, bits);
+    sfree(bits);
 }
 
 void win_tab_destroy(WinGuiSeat *wgs)
@@ -6576,6 +6629,10 @@ void win_tab_destroy(WinGuiSeat *wgs)
     if (wgs->term_hwnd)
         DestroyWindow(wgs->term_hwnd);
     wgs->term_hwnd = NULL;
+    if (wgs->caretbm) {
+        DeleteObject(wgs->caretbm);
+        wgs->caretbm = NULL;
+    }
     if (wgs->term) {
         term_free(wgs->term);
         wgs->term = NULL;
