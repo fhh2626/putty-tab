@@ -140,6 +140,7 @@ struct WinApp {
     int ui_dpi;
     HFONT tab_font;
     int tab_font_dpi;
+    int tab_item_w, tab_item_h;
     bool in_layout;
     bool fullscreen;
     bool dispatching_command;
@@ -297,6 +298,8 @@ static void app_notify_window_state(WinApp *app)
     }
 }
 
+static void app_unify_tab_widths(WinApp *app, int strip_width);
+
 static void app_layout(WinApp *app)
 {
     if (!app->hwnd || app->in_layout)
@@ -338,6 +341,7 @@ static void app_layout(WinApp *app)
     }
     int tab_h = 0;
     if (app->tabs) {
+        app_unify_tab_widths(app, rc.right);
         RECT display = {0, 0, rc.right, rc.bottom};
         TabCtrl_AdjustRect(app->tabs, FALSE, &display);
         tab_h = display.top;
@@ -551,11 +555,36 @@ static void app_retitle(WinApp *app)
         SetWindowTextW(app->hwnd, L"PuTTY");
 }
 
+/* Titles have different lengths. Without a shared item size the tab control
+ * sizes each tab to its text, so the strip looks uneven. Give every tab the
+ * same width: an equal share of the strip, clamped so one tab is not huge and
+ * a crowded strip scrolls instead of shrinking to nothing. */
+static void app_unify_tab_widths(WinApp *app, int strip_width)
+{
+    if (!app->tabs || app->nseats == 0 || strip_width <= 0)
+        return;
+    int dpi = app->ui_dpi >= 96 ? app->ui_dpi : 96;
+    int min_w = MulDiv(112, dpi, 96);
+    int max_w = MulDiv(240, dpi, 96);
+    int width = strip_width / (int)app->nseats;
+    if (width > max_w)
+        width = max_w;
+    if (width < min_w)
+        width = min_w;
+    int height = MulDiv(26, dpi, 96);
+    if (width == app->tab_item_w && height == app->tab_item_h)
+        return;
+    SendMessageW(app->tabs, TCM_SETITEMSIZE, 0, MAKELPARAM(width, height));
+    app->tab_item_w = width;
+    app->tab_item_h = height;
+}
+
 static void app_refresh_tabs(WinApp *app)
 {
     if (!app->tabs)
         return;
     TabCtrl_DeleteAllItems(app->tabs);
+    app->tab_item_w = app->tab_item_h = 0;
     for (size_t i = 0; i < app->nseats; i++) {
         TCITEMW item;
         memset(&item, 0, sizeof(item));
@@ -573,6 +602,9 @@ static void app_refresh_tabs(WinApp *app)
         if (app->seats[i] == app->active)
             TabCtrl_SetCurSel(app->tabs, (int)i);
     }
+    RECT frame;
+    if (app->hwnd && GetClientRect(app->hwnd, &frame))
+        app_unify_tab_widths(app, frame.right);
 }
 
 static void app_policy(WinApp *app, WinGuiSeat *wgs)
@@ -1485,7 +1517,8 @@ WinApp *win_app_new_with_effects(HINSTANCE inst, const WinAppEffects *effects)
 #endif
     app->tabs = CreateWindowExW(
         0, WC_TABCONTROLW, L"",
-        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_OWNERDRAWFIXED | TCS_HOTTRACK,
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | TCS_OWNERDRAWFIXED |
+        TCS_FIXEDWIDTH | TCS_HOTTRACK,
         0, 0, 100, 100, app->hwnd, NULL, inst, NULL);
     if (!app->tabs) goto create_failed;
     SetLastError(0);
