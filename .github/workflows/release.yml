@@ -1,0 +1,151 @@
+name: Release
+
+# Pushing a date tag, such as 20261224 (or 20261224.1 for a second release on
+# the same day), builds, tests and publishes that version. Running the
+# workflow by hand builds and tests without publishing anything.
+on:
+  push:
+    tags:
+      - '20[0-9][0-9][0-9][0-9][0-9][0-9]*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set the version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = $env:GITHUB_REF_NAME
+            if ($version -notmatch '^(\d{4})(\d{4})(?:\.(\d{1,4}))?$') {
+              throw "Tag '$version' is not of the form YYYYMMDD or YYYYMMDD.N"
+            }
+            # [int] drops leading zeros, which would mean octal
+            $year, $day, $number = [int]$Matches[1], [int]$Matches[2], [int]$Matches[3]
+            [void][datetime]::ParseExact($Matches[1] + $Matches[2], 'yyyyMMdd', [cultureinfo]::InvariantCulture)
+            $binary = "$year,$day,$number,0"
+            $kind = '#define RELEASE'
+          } else {
+            $version = 'test-' + $env:GITHUB_SHA.Substring(0, 8)
+            $binary = '0,0,0,0'
+            $kind = ''
+          }
+          @"
+          #define TEXTVER "Putty-Tab $version"
+          #define SSHVER "-Tab-$version"
+          #define BINARY_VERSION $binary
+          $kind
+          "@ | Set-Content version.h
+          Get-Content version.h
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      # The C runtime is linked statically, so that the programs run on
+      # machines without the Visual C++ redistributable. The compiler is named
+      # because CMake would otherwise pick the gcc that runners also have.
+      - name: Build
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
+          call "%VS%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cmake -S . -B out -G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_BUILD_TYPE=Release -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded || exit /b 1
+          cmake --build out || exit /b 1
+          dumpbin /nologo /dependents out\putty.exe > out\putty-dlls.txt || exit /b 1
+          type out\putty-dlls.txt
+          findstr /i "vcruntime api-ms-win-crt" out\putty-dlls.txt && exit /b 1
+          exit /b 0
+
+      - name: Test
+        shell: pwsh
+        run: ctest --test-dir out --output-on-failure -E '^win_pickers_clipboard$'
+
+      # This one drives the real Windows file, font and colour dialogs, and
+      # now and then they do not respond in time, so give it another chance.
+      - name: Test the native dialogs
+        shell: pwsh
+        run: ctest --test-dir out --output-on-failure -R '^win_pickers_clipboard$' --repeat until-pass:3
+
+      - name: Package
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $name = "putty-tab-$env:VERSION-x64"
+          New-Item -ItemType Directory "dist/$name" | Out-Null
+          foreach ($p in 'putty', 'pageant', 'puttygen', 'plink', 'pscp', 'psftp') {
+            Copy-Item "out/$p.exe" "dist/$name/"
+          }
+          Copy-Item LICENCE "dist/$name/LICENCE.txt"
+          Compress-Archive "dist/$name" "dist/$name.zip"
+          Remove-Item -Recurse "dist/$name"
+          Copy-Item out/putty.exe dist/putty.exe
+          $sums = Get-ChildItem dist -File | ForEach-Object {
+            "{0}  {1}`n" -f (Get-FileHash $_.FullName).Hash.ToLower(), $_.Name
+          }
+          # LF line endings, so that sha256sum -c accepts it
+          -join $sums | Set-Content -NoNewline dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: putty-tab-${{ steps.version.outputs.version }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0               # the notes need the history
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: putty-tab-${{ github.ref_name }}
+          path: dist
+
+      # GitHub's own generated notes only list pull requests, so list the
+      # commits since the previous date tag instead.
+      - name: Write the release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if prev=$(git describe --tags --abbrev=0 --match '20[0-9][0-9][0-9][0-9][0-9][0-9]*' "$TAG^"); then
+            echo "Changes since $prev:"
+            echo
+            git log --reverse --format='- %s' "$prev..$TAG"
+          else
+            echo "Putty-Tab $TAG"
+          fi > notes.md
+          cat notes.md
+
+      # A release made on the GitHub website already exists by the time its
+      # tag starts this workflow. In that case just add the files to it.
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "Putty-Tab $TAG" --notes-file notes.md
+          fi
