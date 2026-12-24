@@ -100,6 +100,37 @@ static int parser_child(int id)
     else if(id==18) {
         const char *a[]={"-load","nonexistent session 12345",NULL};
         parse("-load nonexistent",a);
+    } else if(id==19) {
+        /* What WinSCP runs: an exported session, a password file, and a
+         * custom command that changes to the directory it is showing. */
+        err=save_settings("WinSCP temporary session",saved); CHECK(!err,"save WinSCP session"); sfree(err);
+        char tmp[MAX_PATH],cmdfile[MAX_PATH],pwfile[MAX_PATH];GetTempPathA(lenof(tmp),tmp);
+        GetTempFileNameA(tmp,"ptm",0,cmdfile);GetTempFileNameA(tmp,"ptw",0,pwfile);
+        const char *command="cd \"/srv/some dir/\" ; /bin/bash --login\n";
+        FILE *f=fopen(cmdfile,"w");CHECK(f,"create command file");fputs(command,f);fclose(f);
+        f=fopen(pwfile,"w");CHECK(f,"create password file");fputs("secret\n",f);fclose(f);
+        const char *a[]={"-load","WinSCP temporary session","-pwfile",pwfile,"-t","-m",cmdfile,NULL};
+        WinLaunchRequest *r=parse("-load x",a);
+        DeleteFileA(cmdfile);DeleteFileA(pwfile);
+        CHECK(r && r->action==WIN_LAUNCH_OPEN_SESSION,"WinSCP launch opens a session");
+        strbuf *wire=strbuf_new();
+        CHECK(win_launch_request_encode(r,wire,&err),"WinSCP launch can be forwarded");
+        if(err) fprintf(stderr,"%s\n",err);
+        sfree(err);
+        const char *why=NULL;
+        WinLaunchRequest *d=win_launch_request_decode(wire->u,wire->len,&why);
+        CHECK(d,"forwarded WinSCP launch decodes");
+        if(why) fprintf(stderr,"%s\n",why);
+        Conf *c=NULL;
+        if(d && win_launch_request_load_conf(d,&c,&err)) {
+            CHECK(!strcmp(conf_get_str(c,CONF_host),"saved.example") && conf_get_int(c,CONF_port)==2201,"WinSCP host and port kept");
+            CHECK(!strcmp(conf_get_str_ambi(c,CONF_remote_cmd,NULL),command),"WinSCP remote directory command kept");
+            CHECK(!conf_get_bool(c,CONF_nopty),"-t keeps the terminal");
+            CHECK(d->password && !strcmp(d->password,"secret"),"WinSCP password kept");
+            conf_free(c);
+        } else CHECK(false,"forwarded WinSCP conf loads");
+        if(d) win_launch_request_free(d);
+        win_launch_request_free(r); strbuf_free(wire);
     }
     conf_free(saved); return failures?2:0;
 }
@@ -349,7 +380,7 @@ int test_launch_integration(void)
         sfree(val_err);
         win_launch_request_free(req);
     }
-    for(int id=0;id<=18;id++) {
+    for(int id=0;id<=19;id++) {
         wchar_t args[80]; _snwprintf(args,lenof(args),L"--parser-child %d",id);
         DWORD code=child(args,NULL,NULL);
         DWORD expected=(id>=5 && id<=12) || id==14 || id==15 || id==17 || id==18 ? 1 : 0;
