@@ -434,6 +434,167 @@ static void drain_messages(void)
     }
 }
 
+static void check_rect_inside(HWND outer, HWND inner, const char *what)
+{
+    RECT o, i;
+    GetClientRect(outer, &o);
+    MapWindowPoints(outer, NULL, (POINT *)&o, 2);
+    GetWindowRect(inner, &i);
+    CHECK(i.left >= o.left && i.right <= o.right &&
+          i.top >= o.top && i.bottom <= o.bottom, what);
+}
+
+static void test_message_layout(WinApp *app)
+{
+    strbuf *many = strbuf_new();
+    for (int i = 0; i < 400; i++)
+        put_fmt(many, "Line %d\n", i);
+    const char *messages[] = {
+        "Short",
+        "First line\nsecond line\r\nthird line\n",
+        "Network error: a much longer message that has to be wrapped, because "
+        "it goes on for a good deal more than a single line of the window, and "
+        "then names C:\\a\\path\\without\\any\\spaces\\that\\is\\far\\too\\long\\to"
+        "\\fit\\on\\one\\line\\of\\its\\own\\even\\in\\the\\widest\\window\\allowed.ppk",
+        many->s,
+    };
+    HWND frame = win_app_hwnd(app);
+    ShowWindow(frame, SW_SHOWNOACTIVATE);
+    SetWindowPos(frame, NULL, 120, 90, 700, 480, SWP_NOZORDER | SWP_NOACTIVATE);
+    for (size_t m = 0; m < lenof(messages); m++) {
+        bool scrolls = messages[m] == many->s;
+        win_app_notice(app, "PuTTY Error", messages[m]);
+        win_app_drain(app);
+        HWND box = require_window(app, TEST_ROLE_NOTICE, NULL);
+        CHECK(box != NULL, "layout notice shown");
+        if (!box)
+            continue;
+        HWND edit = FindWindowExW(box, NULL, L"EDIT", NULL);
+        HWND ok = GetDlgItem(box, IDOK);
+        check_rect_inside(box, edit, "message text lies inside its window");
+        check_rect_inside(box, ok, "button lies inside its window");
+        RECT er, br, wr, fr;
+        GetWindowRect(edit, &er);
+        GetWindowRect(ok, &br);
+        CHECK(er.bottom <= br.top, "message text does not overlap the button");
+
+        int lines = (int)SendMessageW(edit, EM_GETLINECOUNT, 0, 0);
+        HDC dc = GetDC(edit);
+        HGDIOBJ old = SelectObject(
+            dc, (HFONT)SendMessageW(edit, WM_GETFONT, 0, 0));
+        TEXTMETRICW tm;
+        GetTextMetricsW(dc, &tm);
+        SelectObject(dc, old);
+        ReleaseDC(edit, dc);
+        bool bar = (GetWindowLongW(edit, GWL_STYLE) & WS_VSCROLL) != 0;
+        CHECK(bar == scrolls, "scroll bar appears only for huge messages");
+        if (!scrolls)
+            CHECK(er.bottom - er.top == lines * tm.tmHeight,
+                  "message text is exactly as tall as its lines");
+        if (m == 0)
+            CHECK(lines == 1, "short message stays on one line");
+        if (m == 1)
+            CHECK(lines == 3, "bare newlines break lines");
+        if (m == 2)
+            CHECK(lines >= 3, "long message is wrapped");
+
+        MONITORINFO mi = {sizeof(mi)};
+        GetMonitorInfoW(MonitorFromWindow(frame, MONITOR_DEFAULTTONEAREST), &mi);
+        GetWindowRect(box, &wr);
+        GetWindowRect(frame, &fr);
+        CHECK(wr.left >= mi.rcWork.left && wr.right <= mi.rcWork.right &&
+              wr.top >= mi.rcWork.top && wr.bottom <= mi.rcWork.bottom,
+              "message window is on screen");
+        if (m < 2)
+            CHECK(abs((wr.left + wr.right) - (fr.left + fr.right)) <= 2 &&
+                  abs((wr.top + wr.bottom) - (fr.top + fr.bottom)) <= 2,
+                  "message window is centred on the frame");
+        CHECK(SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0) == 0,
+              "message starts at its first line");
+
+        /* As sent when the window is dragged to another monitor */
+        SendMessageW(edit, WM_VSCROLL, SB_BOTTOM, 0);
+        CHECK((SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0) > 0) == scrolls,
+              "only a huge message can be scrolled");
+        RECT to = {wr.left + 10, wr.top + 10, wr.right + 10, wr.bottom + 10};
+        SendMessageW(box, WM_DPICHANGED, MAKEWPARAM(96, 96), (LPARAM)&to);
+        CHECK(IsWindow(box), "message window survives a DPI change");
+        check_rect_inside(box, edit, "text inside window after DPI change");
+        check_rect_inside(box, ok, "button inside window after DPI change");
+        CHECK(SendMessageW(edit, EM_GETFIRSTVISIBLELINE, 0, 0) == 0,
+              "message is back at its first line after a DPI change");
+        SendMessageW(box, WM_COMMAND, IDOK, 0);
+        win_app_drain(app);
+        CHECK(!IsWindow(box), "layout notice dismissed");
+    }
+    strbuf_free(many);
+}
+
+static int key_result;
+static void key_answer(void *ctx, SeatPromptResult result)
+{
+    key_result = result.kind;
+}
+
+static void press_key(WinApp *app, WPARAM key)
+{
+    MSG msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.hwnd = GetFocus();
+    msg.message = WM_KEYDOWN;
+    msg.wParam = key;
+    msg.lParam = 1;
+    if (!win_app_filter_message(app, &msg))
+        DispatchMessageW(&msg);
+}
+
+/* Enter must never accept a security prompt by default, and the keyboard
+ * must be able to reach every control, including out of the text. */
+static void test_message_keys(WinApp *app, WinGuiSeat *seat)
+{
+    const struct WinGuiPromptFns *fns = win_tab_prompt_fns();
+    SeatDialogText *text = seat_dialog_text_new();
+    seat_dialog_text_append(text, SDT_TITLE, "Local test");
+    seat_dialog_text_append(text, SDT_PARA, "No connection is made");
+    seat_dialog_text_append(text, SDT_BATCH_ABORT, "Connection abandoned.");
+    for (int round = 0; round < 4; round++) {
+        key_result = -1;
+        fns->weak(seat, text, false, key_answer, seat);
+        win_app_drain(app);
+        HWND box = require_window(app, TEST_ROLE_BACKEND_PROMPT, NULL);
+        CHECK(box != NULL, "keyboard test prompt shown");
+        if (!box)
+            break;
+        HWND edit = FindWindowExW(box, NULL, L"EDIT", NULL);
+        HWND yes = GetDlgItem(box, IDYES), no = GetDlgItem(box, IDNO);
+        wchar_t shown[200];
+        GetWindowTextW(edit, shown, lenof(shown));
+        CHECK(!wcscmp(shown, L"No connection is made"),
+              "text for non-interactive tools is left out");
+        CHECK(GetFocus() == no, "focus starts on the safe button");
+        if (round == 1) {
+            SetFocus(edit);            /* Enter from the text */
+        } else if (round == 2) {
+            press_key(app, VK_TAB);
+            CHECK(GetFocus() == edit, "Tab reaches the text");
+            press_key(app, VK_TAB);
+            CHECK(GetFocus() == yes, "Tab leaves the text");
+        } else if (round == 3) {
+            SetFocus(edit);
+        }
+        press_key(app, round == 3 ? VK_ESCAPE : VK_RETURN);
+        win_app_drain(app);
+        CHECK(!IsWindow(box), "key answers the prompt");
+        CHECK(key_result == (round == 2 ? SPRK_OK : SPRK_USER_ABORT),
+              "key gives the expected answer");
+        if (IsWindow(box)) {
+            SendMessageW(box, WM_COMMAND, IDNO, 0);
+            win_app_drain(app);
+        }
+    }
+    seat_dialog_text_free(text);
+}
+
 static void test_wm_quit_loop_step_failure(WinApp *app)
 {
     PostQuitMessage(42);
@@ -616,6 +777,9 @@ static void run_standalone_regression_tests(Conf *conf_template, const WinAppEff
         filename_free(fn);
     }
 
+    test_message_layout(app);
+    if (live_seat)
+        test_message_keys(app, live_seat);
     test_wm_quit_loop_step_failure(app);
     win_app_shutdown(wrong_app);
     win_app_shutdown(app);

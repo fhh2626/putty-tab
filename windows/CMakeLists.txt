@@ -112,6 +112,7 @@ add_executable(putty
   putty-launch-parse.c
   putty-admission.c
   putty-prompts.c
+  putty-message.c
   putty-pickers.c
   putty-clipboard.c
   putty-instance.c

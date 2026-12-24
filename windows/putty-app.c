@@ -8,6 +8,7 @@
 
 #include <commctrl.h>
 #include "putty-app.h"
+#include "putty-message.h"
 #include "putty-instance.h"
 #include "putty-admission.h"
 #include "putty-tab-end.h"
@@ -2326,6 +2327,9 @@ static void perform_end(WinApp *app, uint64_t id, uint64_t generation)
 
 static LRESULT CALLBACK confirm_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
+    LRESULT result;
+    if (win_message_proc(hwnd, msg, wp, lp, &result))
+        return result;
     switch (msg) {
       case WM_COMMAND:
         if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) {
@@ -2364,7 +2368,6 @@ static void open_confirm(WinApp *app, bool is_exit, uint64_t id, const char *tex
         wc.lpfnWndProc = confirm_proc;
         wc.hInstance = app->inst;
         wc.hCursor = LoadCursor(NULL, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
         wc.lpszClassName = L"PuTTYTabConfirm";
         RegisterClassW(&wc);
         registered = true;
@@ -2376,11 +2379,21 @@ static void open_confirm(WinApp *app, bool is_exit, uint64_t id, const char *tex
     app->confirm_open = true;
     if (is_exit)
         app->exit_pending = true;
-    app->ui.confirm_hwnd = CreateWindowExW(
-        WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"PuTTYTabConfirm", L"PuTTY",
-        WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        CW_USEDEFAULT, CW_USEDEFAULT, 420, 140,
-        NULL, NULL, app->inst, NULL);
+    wchar_t *wide = dup_mb_to_wc(CP_ACP, text);
+    WinMessageSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.classname = L"PuTTYTabConfirm";
+    spec.title = L"PuTTY";
+    spec.text = wide;
+    spec.icon = (LPCWSTR)IDI_WARNING;
+    spec.buttons[0].label = L"OK";
+    spec.buttons[0].id = IDOK;
+    spec.buttons[1].label = L"Cancel";
+    spec.buttons[1].id = IDCANCEL;
+    spec.default_id = IDOK;
+    spec.centre_on = app->hwnd;
+    app->ui.confirm_hwnd = win_message_open(&spec);
+    sfree(wide);
     if (!app->ui.confirm_hwnd) {
         win_app_ui_release(app, WIN_UI_CONFIRM, id);
         app->confirm_open = false;
@@ -2389,16 +2402,6 @@ static void open_confirm(WinApp *app, bool is_exit, uint64_t id, const char *tex
         win_app_notice(app, "PuTTY", "Unable to create the confirmation window");
         return;
     }
-    wchar_t *wide = dup_mb_to_wc(CP_ACP, text);
-    HWND label = CreateWindowExW(
-        0, L"STATIC", wide, WS_CHILD | WS_VISIBLE,
-        12, 12, 390, 48, app->ui.confirm_hwnd, NULL, app->inst, NULL);
-    sfree(wide);
-    (void)label;
-    CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                    220, 70, 80, 24, app->ui.confirm_hwnd, (HMENU)IDOK, app->inst, NULL);
-    CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                    310, 70, 80, 24, app->ui.confirm_hwnd, (HMENU)IDCANCEL, app->inst, NULL);
     refresh_enabled(app);
 }
 

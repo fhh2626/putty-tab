@@ -2,6 +2,7 @@
 #include "storage.h"
 #include "putty-rc.h"
 #include "putty-app.h"
+#include "putty-message.h"
 #include "win-gui-seat.h"
 
 typedef enum PromptKind {
@@ -67,8 +68,10 @@ static void build_message(SeatDialogText *text, char **message, char **title)
             const char *item = text->items[i].text ? text->items[i].text : "";
             if (text->items[i].type == SDT_TITLE && item[0])
                 heading = item;
+            else if (text->items[i].type == SDT_BATCH_ABORT)
+                continue;              /* only for non-interactive tools */
             else if (item[0])
-                put_fmt(sb, "%s\r\n", item);
+                put_fmt(sb, "%s%s", sb->len ? "\r\n\r\n" : "", item);
         }
     }
     *title = dupstr(heading);
@@ -238,6 +241,9 @@ static LRESULT CALLBACK prompt_proc_w(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     struct PendingPrompt *p =
         (struct PendingPrompt *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    LRESULT result;
+    if (win_message_proc(hwnd, msg, wp, lp, &result))
+        return result;
     switch (msg) {
       case WM_CREATE: {
         CREATESTRUCTW *cs = (CREATESTRUCTW *)lp;
@@ -246,13 +252,6 @@ static LRESULT CALLBACK prompt_proc_w(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (p)
             p->hwnd = hwnd;
         return 0;
-      }
-      case WM_CTLCOLORSTATIC:
-      case WM_CTLCOLOREDIT: {
-        HDC hdc = (HDC)wp;
-        SetBkColor(hdc, GetSysColor(COLOR_BTNFACE));
-        SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
-        return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
       }
       case WM_COMMAND:
         if (!p)
@@ -270,6 +269,22 @@ static LRESULT CALLBACK prompt_proc_w(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static LPCWSTR prompt_icon(const struct PendingPrompt *p)
+{
+    switch (p->kind) {
+      case PROMPT_LOG:
+        return (LPCWSTR)IDI_QUESTION;
+      case PROMPT_NOTICE:
+        if (strstr(p->title, "fingerprints"))
+            return (LPCWSTR)IDI_INFORMATION;
+        if (strstr(p->title, "Warning"))
+            return (LPCWSTR)IDI_WARNING;
+        return (LPCWSTR)IDI_ERROR;
+      default:
+        return (LPCWSTR)IDI_WARNING;
+    }
 }
 
 static void show_prompt(struct PendingPrompt *p, const char *b1,
@@ -421,7 +436,6 @@ void win_prompt_show_head(WinApp *app)
         wc.lpfnWndProc = prompt_proc_w;
         wc.hInstance = GetModuleHandleW(NULL);
         wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
         wc.lpszClassName = L"PuTTYTabPrompt";
         RegisterClassW(&wc);
         registered = true;
@@ -431,16 +445,35 @@ void win_prompt_show_head(WinApp *app)
     wchar_t *wtitle = dup_mb_to_wc(cp, p->title ? p->title : "PuTTY");
     wchar_t *wmessage = dup_mb_to_wc(cp, p->message ? p->message : "");
 
-    HWND parent_hwnd = attached ? p->parent.hwnd : NULL;
-    HWND hwnd = CreateWindowExW(
-        WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"PuTTYTabPrompt",
-        wtitle ? wtitle : L"PuTTY",
-        WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        CW_USEDEFAULT, CW_USEDEFAULT, 520, 260,
-        parent_hwnd, NULL, GetModuleHandleW(NULL), p);
+    wchar_t *labels[3];
+    labels[0] = p->b1 ? dup_mb_to_wc(CP_ACP, p->b1) : NULL;
+    labels[1] = p->b2 ? dup_mb_to_wc(CP_ACP, p->b2) : NULL;
+    labels[2] = p->b3 ? dup_mb_to_wc(CP_ACP, p->b3) : NULL;
+
+    WinMessageSpec spec;
+    memset(&spec, 0, sizeof(spec));
+    spec.classname = L"PuTTYTabPrompt";
+    spec.title = wtitle ? wtitle : L"PuTTY";
+    spec.text = wmessage ? wmessage : L"";
+    spec.icon = prompt_icon(p);
+    spec.buttons[0].label = labels[0];
+    spec.buttons[0].id = p->id1;
+    spec.buttons[1].label = labels[1];
+    spec.buttons[1].id = p->id2;
+    spec.buttons[2].label = labels[2];
+    spec.buttons[2].id = p->id3;
+    /* The last button is always the one that does nothing risky. */
+    spec.default_id = p->b3 ? p->id3 : p->b2 ? p->id2 : p->id1;
+    spec.owner = attached ? p->parent.hwnd : NULL;
+    spec.centre_on = attached ? p->parent.hwnd : win_app_hwnd(p->app);
+    spec.param = p;
+    HWND hwnd = win_message_open(&spec);
     sfree(wtitle);
+    sfree(wmessage);
+    for (int i = 0; i < 3; i++)
+        sfree(labels[i]);
     if (!hwnd) {
-        sfree(wmessage);
+        p->hwnd = NULL;
         if (p->owns_ui_token)
             win_app_ui_release(p->app, WIN_UI_PROMPT, p->serial);
         else
@@ -449,49 +482,6 @@ void win_prompt_show_head(WinApp *app)
         return;
     }
     p->hwnd = hwnd;
-    HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-    HWND edit = CreateWindowExW(
-        0, L"EDIT", wmessage ? wmessage : L"",
-        WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP |
-        ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-        12, 12, 480, 150, hwnd, NULL, GetModuleHandleW(NULL), NULL);
-    sfree(wmessage);
-    if (font && edit)
-        SendMessageW(edit, WM_SETFONT, (WPARAM)font, FALSE);
-
-    if (p->b1) {
-        wchar_t *wb1 = dup_mb_to_wc(CP_ACP, p->b1);
-        HWND b = CreateWindowExW(
-            0, L"BUTTON", wb1 ? wb1 : L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-            12, 180, 140, 26, hwnd, (HMENU)(INT_PTR)p->id1,
-            GetModuleHandleW(NULL), NULL);
-        sfree(wb1);
-        if (b && font)
-            SendMessageW(b, WM_SETFONT, (WPARAM)font, FALSE);
-    }
-    if (p->b2) {
-        wchar_t *wb2 = dup_mb_to_wc(CP_ACP, p->b2);
-        HWND b = CreateWindowExW(
-            0, L"BUTTON", wb2 ? wb2 : L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            170, 180, 140, 26, hwnd, (HMENU)(INT_PTR)p->id2,
-            GetModuleHandleW(NULL), NULL);
-        sfree(wb2);
-        if (b && font)
-            SendMessageW(b, WM_SETFONT, (WPARAM)font, FALSE);
-    }
-    if (p->b3) {
-        wchar_t *wb3 = dup_mb_to_wc(CP_ACP, p->b3);
-        HWND b = CreateWindowExW(
-            0, L"BUTTON", wb3 ? wb3 : L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-            330, 180, 140, 26, hwnd, (HMENU)(INT_PTR)p->id3,
-            GetModuleHandleW(NULL), NULL);
-        sfree(wb3);
-        if (b && font)
-            SendMessageW(b, WM_SETFONT, (WPARAM)font, FALSE);
-    }
     p->holds_frame = true;
     frame_for_prompts(p->app, +1);
 }
