@@ -1,40 +1,47 @@
 name: Release
 
-# Pushing a date tag, such as 20261224 (or 20261224.1 for a second release on
-# the same day), builds, tests and publishes that version. Running the
-# workflow by hand builds and tests without publishing anything.
+# Started by hand, with "Run workflow" on the Actions page. On main it builds,
+# tests and publishes a release named after today's date, such as 20261224, or
+# 20261224.2 for a second one on the same day. On any other branch it builds
+# and tests without publishing anything.
 on:
-  push:
-    tags:
-      - '20[0-9][0-9][0-9][0-9][0-9][0-9]*'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
 
 jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0               # the version depends on existing tags
 
       - name: Set the version
         id: version
         shell: pwsh
         run: |
-          if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            $version = $env:GITHUB_REF_NAME
-            if ($version -notmatch '^(\d{4})(\d{4})(?:\.(\d{1,4}))?$') {
-              throw "Tag '$version' is not of the form YYYYMMDD or YYYYMMDD.N"
+          if ($env:GITHUB_REF -eq 'refs/heads/main') {
+            # Such as after clicking "Run workflow" twice
+            $released = @(git tag --points-at HEAD) -match '^20\d{6}(\.\d+)?$'
+            if ($released) { throw "This commit is already released as $released" }
+            $now = [DateTime]::UtcNow.AddHours(8)    # the date in China
+            $date = $now.ToString('yyyyMMdd', [cultureinfo]::InvariantCulture)
+            $tags = @(git tag --list "$date*")
+            if ($LASTEXITCODE) { throw 'Cannot list the tags' }
+            $version, $number = $date, 0
+            for ($n = 2; $tags -contains $version; $n++) {
+              $version, $number = "$date.$n", $n
             }
-            # [int] drops leading zeros, which would mean octal
-            $year, $day, $number = [int]$Matches[1], [int]$Matches[2], [int]$Matches[3]
-            [void][datetime]::ParseExact($Matches[1] + $Matches[2], 'yyyyMMdd', [cultureinfo]::InvariantCulture)
-            $binary = "$year,$day,$number,0"
+            # Not from the text: a leading zero in 0105 would mean octal
+            $binary = "$($now.Year),$($now.Month * 100 + $now.Day),$number,0"
             $kind = '#define RELEASE'
           } else {
             $version = 'test-' + $env:GITHUB_SHA.Substring(0, 8)
@@ -108,7 +115,7 @@ jobs:
           retention-days: 7
 
   publish:
-    if: github.ref_type == 'tag'
+    if: github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -121,34 +128,28 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: putty-tab-${{ github.ref_name }}
+          name: putty-tab-${{ needs.build.outputs.version }}
           path: dist
 
       # GitHub's own generated notes only list pull requests, so list the
-      # commits since the previous date tag instead.
+      # commits since the previous release instead.
       - name: Write the release notes
         env:
-          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          if prev=$(git describe --tags --abbrev=0 --match '20[0-9][0-9][0-9][0-9][0-9][0-9]*' "$TAG^"); then
+          if prev=$(git describe --tags --abbrev=0 --match '20[0-9][0-9][0-9][0-9][0-9][0-9]*'); then
             echo "Changes since $prev:"
             echo
-            git log --reverse --format='- %s' "$prev..$TAG"
+            git log --reverse --format='- %s' "$prev..HEAD"
           else
-            echo "Putty-Tab $TAG"
+            echo "Putty-Tab $VERSION"
           fi > notes.md
           cat notes.md
 
-      # A release made on the GitHub website already exists by the time its
-      # tag starts this workflow. In that case just add the files to it.
+      # A release needs a tag, which this creates on the commit that was built.
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-          else
-            gh release create "$TAG" dist/* --verify-tag --title "Putty-Tab $TAG" --notes-file notes.md
-          fi
+          VERSION: ${{ needs.build.outputs.version }}
+        run: gh release create "$VERSION" dist/* --target "$GITHUB_SHA" --title "Putty-Tab $VERSION" --notes-file notes.md
