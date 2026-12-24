@@ -7,6 +7,7 @@
 #include "putty-admission.h"
 
 static int failures, consumed;
+static DWORD ack_read_delay;
 #define CHECK(x, what) do { if (!(x)) { fprintf(stderr, "FAIL broker: %s\n", what); failures++; } } while (0)
 static WinInstanceStatus isolated_claim(WinLaunchRequest *req, const char *ns, char **err)
 {
@@ -46,8 +47,10 @@ static unsigned raw_send(const char *name, const void *data, size_t len,
     CHECK(WriteFile(pipe, data, bodylen, &written, NULL) && written == bodylen,
           "write actual packet bytes");
     unsigned char ack = 0;
-    if (!partial && !discard_ack)
+    if (!partial && !discard_ack) {
+        Sleep(ack_read_delay);
         CHECK(ReadFile(pipe, &ack, 1, &got, NULL) && got == 1, "read broker acknowledgement");
+    }
     CloseHandle(pipe);
     return ack;
 }
@@ -140,6 +143,11 @@ int test_win_instance_main(int argc, char **argv)
     CHECK(consumed == 2, "completed duplicate does not replay");
     strbuf *wire = encode(701);
     wire->u[0] ^= 0xff;
+    /* A client that is slow to read must still get its answer. */
+    ack_read_delay = 200;
+    CHECK(raw_send(name, wire->u, wire->len, false, false) == WIN_LAUNCH_ACK_INVALID,
+          "answer waits for a slow reader");
+    ack_read_delay = 0;
     CHECK(raw_send(name, wire->u, wire->len, false, false) == WIN_LAUNCH_ACK_INVALID,
           "invalid packet rejected");
     wire->u[0] ^= 0xff;
@@ -211,6 +219,32 @@ int test_win_instance_main(int argc, char **argv)
     sfree(err);
     win_launch_request_free(failed);
     if (occupied != INVALID_HANDLE_VALUE) CloseHandle(occupied);
+
+    /* A client that gets its answer but never hangs up */
+    err = NULL;
+    CHECK(isolated_claim(new_request(1002), ns, &err) == WIN_INSTANCE_PRIMARY,
+          "become primary again after the pipe is free");
+    sfree(err);
+    CHECK(WaitNamedPipeA(name, 5000), "wait before lingering client");
+    HANDLE linger = CreateFileA(name, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+                                OPEN_EXISTING, 0, NULL);
+    CHECK(linger != INVALID_HANDLE_VALUE, "connect lingering client");
+    if (linger != INVALID_HANDLE_VALUE) {
+        wire = encode(1003);
+        unsigned char header[4] = { 0, 0, (unsigned char)(wire->len >> 8),
+                                    (unsigned char)wire->len }, ack = 0;
+        DWORD n;
+        CHECK(wire->len < 65536 && WriteFile(linger, header, 4, &n, NULL) &&
+              WriteFile(linger, wire->u, (DWORD)wire->len, &n, NULL) &&
+              ReadFile(linger, &ack, 1, &n, NULL) &&
+              ack == WIN_LAUNCH_ACK_ACCEPTED, "lingering client is answered");
+        strbuf_free(wire);
+    }
+    stopping = GetTickCount64();
+    win_instance_shutdown();
+    CHECK(GetTickCount64() - stopping < 2500,
+          "shutdown bounded while an answered client stays connected");
+    if (linger != INVALID_HANDLE_VALUE) CloseHandle(linger);
     sfree(name);
     printf("production broker: %d failures\n", failures);
     return failures ? 1 : 0;

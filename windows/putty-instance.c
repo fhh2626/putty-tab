@@ -290,9 +290,20 @@ static bool ov_transfer(HANDLE pipe, bool writing, void *data, DWORD len,
     return true;
 }
 
+/* Disconnecting a pipe throws away whatever the client has not read yet, so
+ * after answering, wait for the client to close its end. Anything more it
+ * sends is ignored. */
 static void reply_code_ov(HANDLE pipe, unsigned char code, DWORD deadline)
 {
-    ov_transfer(pipe, true, &code, 1, NULL, deadline);
+    char ignored[4096];
+    if (!ov_transfer(pipe, true, &code, 1, NULL, deadline))
+        return;
+    while (ov_transfer(pipe, false, ignored, sizeof(ignored), shutdown_event, deadline));
+    if (WaitForSingleObject(shutdown_event, 0) == WAIT_OBJECT_0) {
+        /* Still allow a moment for the answer to be read. */
+        deadline = GetTickCount() + 500;
+        while (ov_transfer(pipe, false, ignored, sizeof(ignored), NULL, deadline));
+    }
 }
 
 static void serve_one(HANDLE pipe)
