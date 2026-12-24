@@ -6406,6 +6406,28 @@ static bool win_seat_get_window_pixel_size(Seat *seat, int *x, int *y)
     return true;
 }
 
+/* PuTTY paints its own cursor, so the system caret is only there for
+ * accessibility and must stay invisible. A NULL bitmap asks Windows for a
+ * solid caret, which it XORs onto the screen: that shows as an inverted
+ * block over the cell and leaves inverted ghosts behind whenever the cell
+ * is repainted between ShowCaret and HideCaret. */
+static void create_caret_bitmap(WinGuiSeat *wgs)
+{
+    if (!wgs)
+        return;
+    if (wgs->caretbm) {
+        DeleteObject(wgs->caretbm);
+        wgs->caretbm = NULL;
+    }
+    if (wgs->font_width <= 0 || wgs->font_height <= 0)
+        return;
+    int size = (wgs->font_width + 15) / 16 * 2 * wgs->font_height;
+    char *bits = snewn(size, char);
+    memset(bits, 0, size);
+    wgs->caretbm = CreateBitmap(wgs->font_width, wgs->font_height, 1, 1, bits);
+    sfree(bits);
+}
+
 #ifdef PUTTY_TABBED_GUI
 static uint64_t next_tab_id = 1;
 
@@ -6579,28 +6601,6 @@ WinGuiSeat *win_tab_create(WinApp *app, HWND parent, Conf *conf,
     if (wgs->fatal_seen)
         win_app_on_remote_exit(wgs->app, wgs);
     return wgs;
-}
-
-/* PuTTY paints its own cursor, so the system caret is only there for
- * accessibility and must stay invisible. A NULL bitmap asks Windows for a
- * solid caret, which it XORs onto the screen: that shows as an inverted
- * block over the cell and leaves inverted ghosts behind whenever the cell
- * is repainted between ShowCaret and HideCaret. */
-static void create_caret_bitmap(WinGuiSeat *wgs)
-{
-    if (!wgs)
-        return;
-    if (wgs->caretbm) {
-        DeleteObject(wgs->caretbm);
-        wgs->caretbm = NULL;
-    }
-    if (wgs->font_width <= 0 || wgs->font_height <= 0)
-        return;
-    int size = (wgs->font_width + 15) / 16 * 2 * wgs->font_height;
-    char *bits = snewn(size, char);
-    memset(bits, 0, size);
-    wgs->caretbm = CreateBitmap(wgs->font_width, wgs->font_height, 1, 1, bits);
-    sfree(bits);
 }
 
 void win_tab_destroy(WinGuiSeat *wgs)
