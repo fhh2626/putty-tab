@@ -6,6 +6,7 @@
 .ninja_log
 build.ninja
 /CMakeCache.txt
+/build/
 CMakeFiles/
 Debug/
 Win32/
