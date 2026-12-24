@@ -375,6 +375,12 @@ int test_geometry_demo(Conf *defaults)
     conf_set_int(conf, CONF_close_on_exit, FORCE_OFF);
     conf_set_int(conf, CONF_resize_action, RESIZE_TERM);
     conf_set_bool(conf, CONF_warn_on_close, false);
+    /* Windows limits a window to about the size of the screen. Use a font
+     * small enough for every grid below to fit on 1024x768, even when the
+     * test scales it to 144 DPI. (GitHub runners are 96 DPI and that size.) */
+    FontSpec *small_font = fontspec_new("Courier New", false, 7, ANSI_CHARSET);
+    conf_set_fontspec(conf, CONF_font, small_font);
+    fontspec_free(small_font);
     WinAppEffects effects; memset(&effects, 0, sizeof(effects));
     effects.screenshot = record_shot;
     WinApp *app = win_app_new_with_effects(hinst, &effects);

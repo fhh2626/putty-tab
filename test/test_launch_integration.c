@@ -319,10 +319,12 @@ static void helper_tests(void)
     static wchar_t drive_env[32768];swprintf(drive_env,lenof(drive_env),L"=%c:=%s",cwd[0],cwd);
     size_t envlen=wcslen(drive_env);drive_env[envlen+1]=0;
     wchar_t drive_command[100];swprintf(drive_command,lenof(drive_command),L"\"%c:space helper\" arg",cwd[0]);
-    resolved=win_resolve_helper(base,L"C:\\different-caller",drive_env,drive_command);
+    /* The caller is on another drive, wherever the temp directory is. */
+    const wchar_t *elsewhere=(cwd[0]|32)==L'c' ? L"D:\\different-caller" : L"C:\\different-caller";
+    resolved=win_resolve_helper(base,elsewhere,drive_env,drive_command);
     CHECK(resolved && !wcscmp(resolved,tool),"helper drive-relative uses captured per-drive cwd");sfree(resolved);
     const wchar_t *captured_drives[26]={0};captured_drives[(cwd[0]|32)-L'a']=cwd;
-    resolved=win_resolve_helper_with_drives(base,L"C:\\different-caller",NULL,captured_drives,drive_command);
+    resolved=win_resolve_helper_with_drives(base,elsewhere,NULL,captured_drives,drive_command);
     CHECK(resolved && !wcscmp(resolved,tool),"explicit launch context per-drive cwd does not require environment entries");sfree(resolved);
     const wchar_t relative_env[]=L"PATH=caller-\x4e2d\0\0";
     resolved=win_resolve_helper(base,base,relative_env,L"\"space helper\" arg");

@@ -103,6 +103,13 @@ static HRESULT STDMETHODCALLTYPE capture_folder(IFileDialog *d,IShellItem *folde
     if (SUCCEEDED(hr)) { wcscpy(option_folder,path); CoTaskMemFree(path); }
     return hr;
 }
+/* The shell turns 8.3 names, such as C:\Users\RUNNER~1, into long ones. */
+static void get_long_temp_path(wchar_t *out, DWORD size)
+{
+    GetTempPathW(size,out);
+    DWORD got=GetLongPathNameW(out,out,size);
+    CHECK(got && got<size,"get long temp directory name");
+}
 static void file_options_tests(void)
 {
     HRESULT init=CoInitializeEx(NULL,COINIT_APARTMENTTHREADED);
@@ -112,7 +119,7 @@ static void file_options_tests(void)
     vt.SetDefaultExtension=capture_ext; vt.GetOptions=capture_getopts;
     vt.SetOptions=capture_setopts; vt.SetFileName=capture_name; vt.SetFolder=capture_folder;
     IFileDialog dlg; dlg.lpVtbl=&vt;
-    wchar_t dir[1024],initial[1300]; GetTempPathW(lenof(dir),dir);
+    wchar_t dir[1024],initial[1300]; get_long_temp_path(dir,lenof(dir));
     swprintf(initial,lenof(initial),L"%ls\x521d\x59cb.ppk",dir);
     int filters[]={FILTER_ALL_FILES,FILTER_KEY_FILES,FILTER_DYNLIB_FILES,FILTER_SOUND_FILES};
     const wchar_t *exts[]={L"",L"ppk",L"dll",L"wav"};
@@ -216,7 +223,7 @@ static void picker_tests(WinApp *app,Conf *defaults)
     CHECK(!native || wait_gone(app,native),"worker helper closes active IFileDialog on cancellation");
     CHECK(IsWindowEnabled(GetDlgItem(hwnd,filewc->base_id+2)),"cancel restores file Browse source");
     wchar_t tempdir[MAX_PATH],tempfile[MAX_PATH];
-    GetTempPathW(lenof(tempdir),tempdir); CHECK(GetTempFileNameW(tempdir,L"ptp",0,tempfile),"create own local file-picker fixture");
+    get_long_temp_path(tempdir,lenof(tempdir)); CHECK(GetTempFileNameW(tempdir,L"ptp",0,tempfile),"create own local file-picker fixture");
     wchar_t unicodefile[MAX_PATH];
     swprintf(unicodefile,lenof(unicodefile),L"%ls-\x521d\x59cb",tempfile);
     CHECK(MoveFileW(tempfile,unicodefile),"create Unicode file-picker fixture name");

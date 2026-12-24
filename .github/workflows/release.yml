@@ -54,6 +54,7 @@ jobs:
       # machines without the Visual C++ redistributable. The compiler is named
       # because CMake would otherwise pick the gcc that runners also have.
       - name: Build
+        id: build
         shell: cmd
         run: |
           for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS=%%i"
@@ -71,7 +72,9 @@ jobs:
 
       # This one drives the real Windows file, font and colour dialogs, and
       # now and then they do not respond in time, so give it another chance.
+      # Run it even if other tests failed, so as to see all failures at once.
       - name: Test the native dialogs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
         run: ctest --test-dir out --output-on-failure -R '^win_pickers_clipboard$' --repeat until-pass:3
 
