@@ -43,6 +43,8 @@ typedef enum AppOpKind {
     APP_OP_CONFIRM_COMMIT,
     APP_OP_CA,
     APP_OP_ACTIVATE,
+    APP_OP_CYCLE,
+    APP_OP_MOVE_TAB,
     APP_OP_CONFIG_ADVANCE,
     APP_OP_EFFECT,
     APP_OP_GEOMETRY,
@@ -131,6 +133,9 @@ struct WinApp {
     WinUiTransaction ui;
     WinAppEffects effects;
     uint64_t pressed_close_id;
+    uint64_t drag_tab_id;      /* tab under a held left button, or 0 */
+    int drag_start_x;
+    bool dragging;             /* moved past the system drag threshold */
     HWND reconfig_hwnd;
     uint64_t reconfig_tab;
     uint64_t reconfig_gen;
@@ -637,6 +642,23 @@ static void app_unify_tab_widths(WinApp *app, int strip_width)
     app->tab_item_h = height;
 }
 
+/* Insert or overwrite one strip item from the seat at the same index. */
+static void app_put_tab_item(WinApp *app, size_t i, UINT msg)
+{
+    TCITEMW item;
+    memset(&item, 0, sizeof(item));
+    item.mask = TCIF_TEXT | TCIF_PARAM;
+    const wchar_t *title = win_tab_title(app->seats[i]);
+    wchar_t buf[160];
+    _snwprintf(buf, lenof(buf), L"%s%s",
+               app->seats[i]->attention ? L"! " : L"",
+               title ? title : L"Terminal");
+    buf[lenof(buf) - 1] = 0;
+    item.pszText = buf;
+    item.lParam = (LPARAM)win_tab_id(app->seats[i]);
+    SendMessageW(app->tabs, msg, (WPARAM)i, (LPARAM)&item);
+}
+
 static void app_refresh_tabs(WinApp *app)
 {
     if (!app->tabs)
@@ -644,19 +666,7 @@ static void app_refresh_tabs(WinApp *app)
     TabCtrl_DeleteAllItems(app->tabs);
     app->tab_item_w = app->tab_item_h = 0;
     for (size_t i = 0; i < app->nseats; i++) {
-        TCITEMW item;
-        memset(&item, 0, sizeof(item));
-        item.mask = TCIF_TEXT | TCIF_PARAM;
-        const wchar_t *title = win_tab_title(app->seats[i]);
-        wchar_t buf[160];
-        if (app->seats[i]->attention)
-            _snwprintf(buf, lenof(buf), L"! %s", title ? title : L"Terminal");
-        else
-            _snwprintf(buf, lenof(buf), L"%s", title ? title : L"Terminal");
-        buf[lenof(buf) - 1] = 0;
-        item.pszText = buf;
-        item.lParam = (LPARAM)win_tab_id(app->seats[i]);
-        SendMessageW(app->tabs, TCM_INSERTITEMW, (WPARAM)i, (LPARAM)&item);
+        app_put_tab_item(app, i, TCM_INSERTITEMW);
         if (app->seats[i] == app->active)
             TabCtrl_SetCurSel(app->tabs, (int)i);
     }
@@ -739,6 +749,40 @@ static void app_activate(WinApp *app, WinGuiSeat *wgs)
     app_retitle(app);
     if (wgs && wgs->term_hwnd)
         SetFocus(wgs->term_hwnd);
+}
+
+/* Select the next (step 1) or previous (step -1) tab, wrapping round. */
+static void app_cycle_tab(WinApp *app, int step)
+{
+    int n = (int)app->nseats;
+    int idx = tab_index_of(app, app->active);
+    if (idx < 0 || n < 2)
+        return;
+    app_activate(app, app->seats[(idx + step + n) % n]);
+}
+
+/* Reorder in place. Rebuilding the strip would reset its scroll position
+ * and move the tabs under a pointer that is still dragging. */
+static void app_move_tab(WinApp *app, WinGuiSeat *wgs, int to)
+{
+    int from = tab_index_of(app, wgs);
+    if (from < 0)
+        return;
+    to = max(0, min(to, (int)app->nseats - 1));
+    if (from == to)
+        return;
+    int step = to > from ? 1 : -1;
+    for (int i = from; i != to; i += step)
+        app->seats[i] = app->seats[i + step];
+    app->seats[to] = wgs;
+    if (!app->tabs)
+        return;
+    for (int i = min(from, to); i <= max(from, to); i++)
+        app_put_tab_item(app, (size_t)i, TCM_SETITEMW);
+    int active = tab_index_of(app, app->active);
+    if (active >= 0)
+        TabCtrl_SetCurSel(app->tabs, active);
+    InvalidateRect(app->tabs, NULL, TRUE);
 }
 
 /* Size the shared frame from this session's configured rows and columns.
@@ -1294,6 +1338,45 @@ static bool point_on_close(WinApp *app, HWND tabs, int index, POINT pt)
     return PtInRect(&close_rc, pt) != 0;
 }
 
+/* Ask for the held tab to take the place of whichever tab the pointer is
+ * over. Only the horizontal position counts, so the pointer may wander off
+ * the strip. Tabs share one width, so a moved tab ends up under the pointer
+ * and does not bounce back. */
+static void tab_drag_move(WinApp *app, HWND tabs, POINT pt)
+{
+    WinGuiSeat *wgs = seat_by_id(app, app->drag_tab_id);
+    int from = wgs ? tab_index_of(app, wgs) : -1;
+    if (from < 0)
+        return;
+    if (!app->dragging &&
+        abs(pt.x - app->drag_start_x) <= GetSystemMetrics(SM_CXDRAG))
+        return;
+    app->dragging = true;
+
+    RECT client, item;
+    int last = (int)app->nseats - 1;
+    if (!GetClientRect(tabs, &client) ||
+        !TabCtrl_GetItemRect(tabs, from, &item))
+        return;
+    pt.x = max(client.left, min(pt.x, client.right - 1));
+    pt.y = (item.top + item.bottom) / 2;
+    int to = tab_hit(app, pt);
+    if (to < 0 && TabCtrl_GetItemRect(tabs, last, &item) &&
+        pt.x >= item.right)
+        to = last;
+    if (to < 0)
+        return;
+
+    /* Queue this even if the tab is already there: an earlier move may still
+     * be waiting, and this one has to undo it. An idle move does nothing. */
+    struct AppOp op;
+    memset(&op, 0, sizeof(op));
+    op.kind = APP_OP_MOVE_TAB;
+    op.tab_id = app->drag_tab_id;
+    op.cols = to;
+    enqueue_op(app, op);
+}
+
 static LRESULT CALLBACK tab_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     WinApp *app = the_app;
@@ -1311,6 +1394,12 @@ static LRESULT CALLBACK tab_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             track.dwFlags = TME_LEAVE;
             track.hwndTrack = hwnd;
             TrackMouseEvent(&track);
+            if (app->drag_tab_id) {
+                if ((wp & MK_LBUTTON) && IsWindowEnabled(app->hwnd))
+                    tab_drag_move(app, hwnd, pt);
+                else
+                    ReleaseCapture(); /* WM_CAPTURECHANGED ends the drag */
+            }
         } else if (msg == WM_MOUSELEAVE) {
             app->hover_tab = -1;
             InvalidateRect(hwnd, NULL, TRUE);
@@ -1336,10 +1425,31 @@ static LRESULT CALLBACK tab_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     win_app_request_close_tab(app, wgs);
                 return 0;
             }
+            if (app->drag_tab_id)
+                ReleaseCapture();
         } else if (msg == WM_CAPTURECHANGED) {
             app->pressed_close_id = 0;
+            app->drag_tab_id = 0;
+            app->dragging = false;
         }
+        /* A quick second press arrives as a double click. */
+        bool press = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK;
+        POINT press_pt = { (short)LOWORD(lp), (short)HIWORD(lp) };
+        int press_hit = press ? tab_hit(app, press_pt) : -1;
         LRESULT result = CallWindowProcW(app->tab_orig, hwnd, msg, wp, lp);
+        if (press) {
+            /* The control has selected the tab. Hold the mouse in case
+             * this press turns into a drag. Selecting a clipped tab scrolls
+             * the strip and can leave another tab under the pointer; do not
+             * start a drag from there. */
+            int hit = tab_hit(app, press_pt);
+            if (hit >= 0 && hit == press_hit && (size_t)hit < app->nseats) {
+                SetCapture(hwnd);
+                app->drag_tab_id = win_tab_id(app->seats[hit]);
+                app->drag_start_x = press_pt.x;
+                app->dragging = false;
+            }
+        }
         /* Clicking the tab that is already selected does not send
          * TCN_SELCHANGE, so the tab control keeps the keyboard and
          * typed characters never reach the terminal. */
@@ -1914,8 +2024,30 @@ void win_app_submit(WinApp *app, WinLaunchRequest *req)
     enqueue_op(app, op);
 }
 
+/* Ctrl+Tab and Ctrl+Shift+Tab, typed in the terminal or the tab strip.
+ * Alt is excluded because AltGr is reported as Ctrl+Alt. */
+static bool filter_tab_switch(WinApp *app, MSG *msg)
+{
+    if (msg->message != WM_KEYDOWN || msg->wParam != VK_TAB ||
+        GetKeyState(VK_CONTROL) >= 0 || GetKeyState(VK_MENU) < 0)
+        return false;
+    if (msg->hwnd != app->tabs &&
+        !(app->active && msg->hwnd == app->active->term_hwnd))
+        return false;
+    if (IsWindowEnabled(app->hwnd)) {
+        struct AppOp op;
+        memset(&op, 0, sizeof(op));
+        op.kind = APP_OP_CYCLE;
+        op.cols = GetKeyState(VK_SHIFT) < 0 ? -1 : 1;
+        enqueue_op(app, op);
+    }
+    return true;
+}
+
 static bool filter_message(WinApp *app, MSG *msg)
 {
+    if (app && filter_tab_switch(app, msg))
+        return true;
     if (app && app->config_hwnd &&
         win_new_config_filter(app->config_hwnd, msg))
         return true;
@@ -2495,6 +2627,12 @@ static void perform_op(WinApp *app, struct AppOp *op)
             app_activate(app, wgs);
         break;
       }
+      case APP_OP_CYCLE:
+        app_cycle_tab(app, op->cols);
+        break;
+      case APP_OP_MOVE_TAB:
+        app_move_tab(app, seat_by_id(app, op->tab_id), op->cols);
+        break;
       case APP_OP_RESTART: {
         WinGuiSeat *wgs = seat_by_id(app, op->tab_id);
         if (wgs && win_tab_generation(wgs) == op->generation)

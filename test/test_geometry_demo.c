@@ -60,6 +60,155 @@ static void select_tab(WinApp *app, int index)
     SendMessageW(win_app_hwnd(app), WM_NOTIFY, hdr.idFrom, (LPARAM)&hdr);
     win_app_drain(app);
 }
+static uint64_t strip_id(HWND tabs, int index)
+{
+    TCITEMW item = {0};
+    item.mask = TCIF_PARAM;
+    SendMessageW(tabs, TCM_GETITEMW, index, (LPARAM)&item);
+    return (uint64_t)item.lParam;
+}
+static LPARAM strip_point(HWND tabs, int index)
+{
+    RECT rc = {0};
+    TabCtrl_GetItemRect(tabs, index, &rc);
+    return MAKELPARAM(rc.left + 12, (rc.top + rc.bottom) / 2);
+}
+static bool press_tab_key(WinApp *app, HWND hwnd, bool shift, bool alt)
+{
+    BYTE old[256], keys[256];
+    GetKeyboardState(old);
+    memcpy(keys, old, sizeof(keys));
+    keys[VK_CONTROL] = 0x80;
+    keys[VK_SHIFT] = shift ? 0x80 : 0;
+    keys[VK_MENU] = alt ? 0x80 : 0;
+    SetKeyboardState(keys);
+    MSG msg = {hwnd, WM_KEYDOWN, VK_TAB, 1};
+    bool handled = win_app_filter_message(app, &msg);
+    SetKeyboardState(old);
+    return handled;
+}
+static void test_switch_and_reorder(Conf *conf, const WinAppEffects *effects)
+{
+    WinApp *app = win_app_new_with_effects(hinst, effects);
+    CHECK(app != NULL, "tab-order frame");
+    if (!app)
+        return;
+    for (int i = 0; i < 3; i++)
+        win_app_submit(app, demo_request(conf, NULL));
+    win_app_drain(app);
+    HWND tabs = FindWindowExW(win_app_hwnd(app), NULL, WC_TABCONTROLW, NULL);
+    CHECK(TabCtrl_GetItemCount(tabs) == 3, "three tabs to reorder");
+    uint64_t id[3];
+    WinGuiSeat *s[3];
+    for (int i = 0; i < 3; i++) {
+        id[i] = strip_id(tabs, i);
+        s[i] = win_app_seat(app, id[i]);
+    }
+    if (!s[0] || !s[1] || !s[2]) {
+        CHECK(false, "every strip item names a seat");
+        win_app_shutdown(app);
+        return;
+    }
+
+    CHECK(win_app_is_active(app, s[2]), "newest tab starts active");
+    CHECK(press_tab_key(app, s[2]->term_hwnd, false, false), "Ctrl+Tab is consumed");
+    win_app_drain(app);
+    CHECK(win_app_is_active(app, s[0]), "Ctrl+Tab wraps to the first tab");
+    press_tab_key(app, s[0]->term_hwnd, true, false);
+    win_app_drain(app);
+    CHECK(win_app_is_active(app, s[2]), "Ctrl+Shift+Tab wraps to the last tab");
+    press_tab_key(app, s[2]->term_hwnd, false, false);
+    press_tab_key(app, s[2]->term_hwnd, false, false);
+    win_app_drain(app);
+    CHECK(win_app_is_active(app, s[1]), "two queued presses advance two tabs");
+    CHECK(!press_tab_key(app, s[1]->term_hwnd, false, true), "AltGr+Tab is left alone");
+
+    /* A press without movement selects but does not reorder. */
+    SendMessageW(tabs, WM_LBUTTONDOWN, MK_LBUTTON, strip_point(tabs, 0));
+    SendMessageW(tabs, WM_LBUTTONUP, 0, strip_point(tabs, 0));
+    win_app_drain(app);
+    CHECK(win_app_is_active(app, s[0]) && strip_id(tabs, 0) == id[0],
+          "plain click only selects");
+
+    SendMessageW(tabs, WM_LBUTTONDOWN, MK_LBUTTON, strip_point(tabs, 0));
+    SendMessageW(tabs, WM_MOUSEMOVE, MK_LBUTTON, strip_point(tabs, 2));
+    win_app_drain(app);
+    SendMessageW(tabs, WM_LBUTTONUP, 0, strip_point(tabs, 2));
+    win_app_drain(app);
+    CHECK(strip_id(tabs, 0) == id[1] && strip_id(tabs, 1) == id[2] &&
+          strip_id(tabs, 2) == id[0], "drag moves the first tab to the end");
+    CHECK(win_app_is_active(app, s[0]) && TabCtrl_GetCurSel(tabs) == 2,
+          "dragged tab stays selected");
+    CHECK(GetCapture() != tabs, "releasing the button ends the drag");
+
+    /* There and back before the queue drains: the return must count. */
+    SendMessageW(tabs, WM_LBUTTONDOWN, MK_LBUTTON, strip_point(tabs, 2));
+    SendMessageW(tabs, WM_MOUSEMOVE, MK_LBUTTON, strip_point(tabs, 0));
+    SendMessageW(tabs, WM_MOUSEMOVE, MK_LBUTTON, strip_point(tabs, 2));
+    SendMessageW(tabs, WM_LBUTTONUP, 0, strip_point(tabs, 2));
+    win_app_drain(app);
+    CHECK(strip_id(tabs, 0) == id[1] && strip_id(tabs, 1) == id[2] &&
+          strip_id(tabs, 2) == id[0], "drag out and back restores the order");
+
+    SendMessageW(tabs, WM_MOUSEMOVE, 0, strip_point(tabs, 0));
+    win_app_drain(app);
+    CHECK(strip_id(tabs, 2) == id[0], "moving after release does not reorder");
+
+    SendMessageW(tabs, WM_LBUTTONDOWN, MK_LBUTTON, strip_point(tabs, 2));
+    SendMessageW(tabs, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(-50, 200));
+    win_app_drain(app);
+    SendMessageW(tabs, WM_LBUTTONUP, 0, MAKELPARAM(-50, 200));
+    CHECK(strip_id(tabs, 0) == id[0] && strip_id(tabs, 1) == id[1] &&
+          strip_id(tabs, 2) == id[2], "drag past the left edge moves to the front");
+    press_tab_key(app, s[0]->term_hwnd, false, false);
+    win_app_drain(app);
+    CHECK(win_app_is_active(app, s[1]), "Ctrl+Tab follows the strip order");
+
+    /* Pressing a clipped tab scrolls the strip under a still pointer. That
+     * press must select the tab, not start dragging whatever slid there. */
+    win_app_submit(app, demo_request(conf, NULL));
+    win_app_drain(app);
+    uint64_t extra = strip_id(tabs, 3);
+    WinGuiSeat *fourth = win_app_seat(app, extra);
+    CHECK(fourth && win_app_is_active(app, fourth), "fourth tab opens at the end");
+    if (fourth)
+        press_tab_key(app, fourth->term_hwnd, false, false);
+    win_app_drain(app);
+    RECT frame, client, before = {0}, after = {0};
+    GetWindowRect(win_app_hwnd(app), &frame);
+    GetClientRect(win_app_hwnd(app), &client);
+    TabCtrl_GetItemRect(tabs, 0, &before);
+    int tab_w = before.right - before.left;
+    SetWindowPos(win_app_hwnd(app), NULL, 0, 0,
+                 (frame.right - frame.left) - client.right + tab_w * 14 / 5,
+                 frame.bottom - frame.top,
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    win_app_drain(app);
+    LPARAM press = strip_point(tabs, 2);
+    TabCtrl_GetItemRect(tabs, 2, &before);
+    SendMessageW(tabs, WM_LBUTTONDOWN, MK_LBUTTON, press);
+    TabCtrl_GetItemRect(tabs, 2, &after);
+    CHECK(after.left < before.left, "pressing a clipped tab scrolls the strip");
+    CHECK(GetCapture() != tabs, "scrolling press does not arm a drag");
+    int nudge = GetSystemMetrics(SM_CXDRAG) + 2;
+    SendMessageW(tabs, WM_MOUSEMOVE, MK_LBUTTON,
+                 MAKELPARAM(LOWORD(press) + nudge, HIWORD(press)));
+    win_app_drain(app);
+    SendMessageW(tabs, WM_LBUTTONUP, 0, press);
+    win_app_drain(app);
+    CHECK(win_app_is_active(app, s[2]), "clipped tab is selected");
+    CHECK(strip_id(tabs, 0) == id[0] && strip_id(tabs, 1) == id[1] &&
+          strip_id(tabs, 2) == id[2] && strip_id(tabs, 3) == extra,
+          "scrolling press does not reorder");
+    CHECK(GetCapture() != tabs, "scrolling press leaves no capture");
+
+    /* The second press of a quick pair arrives as a double click. */
+    SendMessageW(tabs, WM_LBUTTONDBLCLK, MK_LBUTTON, strip_point(tabs, 2));
+    CHECK(GetCapture() == tabs, "double-click press can start a drag");
+    SendMessageW(tabs, WM_LBUTTONUP, 0, strip_point(tabs, 2));
+    win_app_drain(app);
+    win_app_shutdown(app);
+}
 static BOOL CALLBACK find_apply(HWND hwnd, LPARAM param)
 {
     wchar_t text[80] = {0};
@@ -706,6 +855,7 @@ int test_geometry_demo(Conf *defaults)
         }
         conf_free(locked);
     }
+    test_switch_and_reorder(conf, &effects);
     conf_free(conf);
     DeleteFileW(path1); DeleteFileW(path2); DeleteFileW(cancelled);
     if (hr == S_OK || hr == S_FALSE) CoUninitialize();
