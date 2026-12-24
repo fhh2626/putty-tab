@@ -165,7 +165,11 @@ add_test(NAME backend_end COMMAND test_backend_end)
 add_executable(test_nontabbed_reconfig ${CMAKE_SOURCE_DIR}/test/test_nontabbed_reconfig.c)
 add_dependencies(test_nontabbed_reconfig legacy_reconfig_fixture)
 target_link_libraries(test_nontabbed_reconfig ws2_32 ${platform_libraries})
-add_test(NAME win_nontabbed_reconfig COMMAND test_nontabbed_reconfig)
+# This test refuses to run on the user's visible desktop.
+add_executable(hidden_desktop ${CMAKE_SOURCE_DIR}/test/hidden_desktop.c)
+target_link_libraries(hidden_desktop user32 shell32)
+add_test(NAME win_nontabbed_reconfig
+  COMMAND hidden_desktop $<TARGET_FILE:test_nontabbed_reconfig>)
 set_tests_properties(win_nontabbed_reconfig PROPERTIES TIMEOUT 30)
 
 add_executable(puttytel

@@ -422,6 +422,18 @@ static HWND require_window(WinApp *app, TestWindowRole role, HWND owner)
     return require_window_owner_scoped(app, role, owner, true);
 }
 
+/* Call after shutting down an app, so that its WM_QUIT does not end the next
+ * test's main loop. Windows only reports WM_QUIT once no posted messages are
+ * left, so peeking for WM_QUIT alone misses it if anything else is queued. */
+static void drain_messages(void)
+{
+    MSG msg;
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+        if (msg.message != WM_QUIT)
+            DispatchMessageW(&msg);
+    }
+}
+
 static void test_wm_quit_loop_step_failure(WinApp *app)
 {
     PostQuitMessage(42);
@@ -605,11 +617,9 @@ static void run_standalone_regression_tests(Conf *conf_template, const WinAppEff
     }
 
     test_wm_quit_loop_step_failure(app);
-    MSG qmsg;
-    while (PeekMessageW(&qmsg, NULL, WM_QUIT, WM_QUIT, PM_REMOVE)) {}
     win_app_shutdown(wrong_app);
     win_app_shutdown(app);
-    while (PeekMessageW(&qmsg, NULL, WM_QUIT, WM_QUIT, PM_REMOVE)) {}
+    drain_messages();
 }
 
 static void test_seat_abort_isolation(void)
@@ -1219,8 +1229,7 @@ int main(int argc, char **argv)
     win_app_enqueue_effect(app, count_effect, snew(int), discard_payload);
 shutdown_app:
     win_app_shutdown(app);
-    MSG drain_quit;
-    while (PeekMessageW(&drain_quit, NULL, WM_QUIT, WM_QUIT, PM_REMOVE)) {}
+    drain_messages();
     CHECK(discarded == 2 && completion_runs == 40 && effect_runs == 40,
           "shutdown releases owned completion and lifecycle payloads without invocation");
     CHECK(callbacks == 1, "shutdown invokes no consumer");
